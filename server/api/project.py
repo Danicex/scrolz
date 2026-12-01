@@ -14,6 +14,9 @@ from database import SessionDep
 from task.task import run_process_pdf, run_video_pipeline
 from task.task_status import get_task, init_task
 
+
+from utils.r2_urls import project_out, r2_url
+
 router = APIRouter(prefix="/project", tags=["scrolz-api"])
 
 
@@ -73,20 +76,32 @@ def task_status(task_id: str, debug: bool = False):
 
 @router.get("/")
 def list_projects(session: SessionDep, user_id: CurrentUser):
-    return crud.list_projects(session, user_id)
+    return [project_out(p) for p in crud.list_projects(session, user_id)]
 
 
 @router.get("/{project_id}")
 def get_project(session: SessionDep, project_id: int, user_id: CurrentUser):
-    return get_owned(session, project_id, user_id)
+    return project_out(get_owned(session, project_id, user_id))
 
 
 @router.get("/{project_id}/content")
-def get_project_content(session: SessionDep, project_id: int, user_id: CurrentUser):
-    """The chunks json: text, summary, quiz and audio path per chunk."""
-    project = get_owned(session, project_id, user_id)
-    with open(project.json_path, encoding="utf-8") as f:
-        return json.load(f)
+def get_project_content(session: SessionDep, project_id: int, 
+                        # user_id=1
+                        user_id: CurrentUser
+                        ):
+    """Text, summary, quiz and media links per chunk, read from the database."""
+    get_owned(session, project_id, user_id)
+    return {
+        c.key: {
+            "text": c.text,
+            "summarized_text": c.summarized_text,
+            "quiz": c.quiz,
+            "audio": r2_url(c.audio),
+            "video_url": r2_url(c.video_url),
+            "project_name": c.project_name,
+        }
+        for c in crud.get_project_chunks(session, project_id)
+    }
 
 
 @router.patch("/{project_id}")

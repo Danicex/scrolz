@@ -17,13 +17,13 @@ class DashboardScreen extends StatefulWidget {
 class _DashboardScreenState extends State<DashboardScreen> {
   int _currentIndex = 0;
 
-  final _screens = const [
-    FeedScreen(),
-    LibraryScreen(),
-    UploadScreen(),
-    ChatScreen(),
-    ProfileScreen(),
-  ];
+  List<Widget> get _screens => [
+        FeedScreen(active: _currentIndex == 0),
+        const LibraryScreen(),
+        const UploadScreen(),
+        const ChatScreen(),
+        const ProfileScreen(),
+      ];
 
   @override
   Widget build(BuildContext context) {

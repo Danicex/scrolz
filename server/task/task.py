@@ -1,32 +1,27 @@
 import logging
-import traceback
-
-from utils.process_pdf import process_pdf
-from celery_app import celery_app
-from task.task_status import fail_task, log_step, update_task
-from sqlmodel import Session
-
-import crud
-from create_video.compile_video import compile_video
-from database import engine
-from model import Chunk, Project, now
-
-from sqlmodel import Session, select
+import mimetypes
 import os
 import shutil
 import traceback
-import mimetypes
 from pathlib import Path
 
 import boto3
 from botocore.config import Config
+from sqlmodel import Session, select
 
-from config import IMAGES_DIR, OUTPUT_VIDEO_DIR, VIDEO_ASSET, AUDIO_DIR, PROCESS_PDF_DIR, JSON_DIR
-
-# --- adjust these imports to match your project ---
-from database import engine                      # your SQLModel engine
+import crud
+from celery_app import celery_app
+from config import AUDIO_DIR, IMAGES_DIR, JSON_DIR, OUTPUT_VIDEO_DIR, PROCESS_PDF_DIR, VIDEO_ASSET
+from create_video.compile_video import compile_video
+from database import engine
+from model import Chunk, Project, now
+from task.task_status import fail_task, log_step, update_task
+from utils.process_pdf import process_pdf
 
 log = logging.getLogger(__name__)
+
+# must also exist in task_status.STAGE_RANGE (see below)
+MIGRATE_STAGE = "migrating"
 
 # The heavy libraries (whisper, moviepy, ...) are imported inside the tasks,
 # so the API process doesn't load them just to queue a job.
@@ -51,9 +46,7 @@ def run_process_pdf(self, pdf_path: str, filename: str, user_id: int, task_id: i
     update_task(job_id, status="processing_pdf")
 
     try:
-
         result = process_pdf(pdf_path, filename, user_id, task_id, progress=make_progress(job_id))
-        
     except Exception as e:
         log.exception("[job %s] stage 1 failed", job_id[:8])
         fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
@@ -76,24 +69,23 @@ def run_process_pdf(self, pdf_path: str, filename: str, user_id: int, task_id: i
 @celery_app.task(bind=True)
 def run_video_pipeline(self, json_path: str, project_id: int, job_id: str):
     try:
-        result = compile_video(json_path, project_id,  progress=make_progress(job_id))  # {"dir": video_path, "status": True}
+        result = compile_video(json_path, project_id, progress=make_progress(job_id))  # {"dir": video_path, "status": True}
 
         with Session(engine) as session:
             crud.set_video_path(session, project_id, result["dir"])
-            
+
     except Exception as e:
         log.exception("[job %s] stage 2 failed", job_id[:8])
         fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
         raise
 
     log_step(job_id, "creating_video", "finished", msg=result["dir"], fraction=1.0)
-    update_task(job_id, status="done", percent=100, video_path=result["dir"])
-    migrate_and_cleanup.delaay()
+    # "done" is set by migrate_and_cleanup, once the files are safely in R2
+    migrate_and_cleanup.delay(project_id, job_id)
     return result
 
 
-
-# ---------- Stage 2: migrate files to R2 and clean up ----------
+# ---------- Stage 3: migrate files to R2 and clean up ----------
 # Single-file version: R2 client, helpers and the Celery task all live here.
 
 
@@ -101,11 +93,15 @@ def run_video_pipeline(self, json_path: str, project_id: int, job_id: str):
 # R2 helpers
 # ---------------------------------------------------------------------------
 def _r2_client():
+    cfg = {k: os.environ.get(k, "").strip() for k in ("R2_ENDPOINT_URL", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")}
+    empty = [k for k, v in cfg.items() if not v]
+    if empty:
+        raise RuntimeError(f"R2 settings missing or empty in .env (restart the worker after editing it): {', '.join(empty)}")
     return boto3.client(
         "s3",
-        endpoint_url=os.environ["R2_ENDPOINT_URL"],
-        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+        endpoint_url=cfg["R2_ENDPOINT_URL"],
+        aws_access_key_id=cfg["R2_ACCESS_KEY_ID"],
+        aws_secret_access_key=cfg["R2_SECRET_ACCESS_KEY"],
         region_name="auto",
         config=Config(signature_version="s3v4", retries={"max_attempts": 3}),
     )
@@ -116,13 +112,13 @@ def _is_remote(path: str | None) -> bool:
 
 
 def _upload(client, bucket: str, local_path: str, key: str) -> str:
-    """Upload one file and return the R2 key. Raises if the file is missing."""
+    """Upload one file and return an r2://bucket/key reference. Raises if the file is missing."""
     p = Path(local_path)
     if not p.is_file():
         raise FileNotFoundError(f"missing file for upload: {local_path}")
     content_type = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
     client.upload_file(str(p), bucket, key, ExtraArgs={"ContentType": content_type})
-    return key
+    return f"r2://{bucket}/{key}"
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +137,18 @@ def _rm_dir(base: Path, project_name: str) -> int:
         shutil.rmtree(target, ignore_errors=True)
         return 1
     return 0
+
+
+def _rm_dirs_starting_with(base: Path, project_name: str) -> int:
+    """video_assets/<project_name>_<chunk key>/ folders."""
+    removed = 0
+    if not base.is_dir():
+        return removed
+    for d in base.iterdir():
+        if d.is_dir() and d.name.startswith(f"{project_name}_"):
+            shutil.rmtree(d, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def _rm_files_containing(base: Path, project_name: str) -> int:
@@ -162,14 +170,14 @@ def _rm_files_containing(base: Path, project_name: str) -> int:
 # ---------------------------------------------------------------------------
 @celery_app.task(bind=True)
 def migrate_and_cleanup(self, project_id: int, job_id: str):
-
     try:
-        # R2 bucket names only allow lowercase letters, numbers and hyphens (no underscores)
-        cover_bucket = os.environ.get("R2_BUCKET_COVERS",'' )
-        video_bucket = os.environ.get("R2_BUCKET_VIDEOS",'')
-        audio_bucket = os.environ.get("R2_BUCKET_AUDIO",'')
+        # R2 bucket names only allow lowercase letters, numbers and hyphens (no underscores).
+        # A missing variable fails right here with a clear KeyError, not on the first upload.
+        cover_bucket = os.getenv("R2_BUCKET_COVERS")
+        video_bucket = os.getenv("R2_BUCKET_VIDEOS")
+        audio_bucket = os.getenv("R2_BUCKET_AUDIO")
         client = _r2_client()
-        log_step(job_id, "migrate & clean up", "started", fraction=0.0)
+        log_step(job_id, MIGRATE_STAGE, "started", fraction=0.0)
 
         with Session(engine) as session:
             project = session.get(Project, project_id)
@@ -180,11 +188,10 @@ def migrate_and_cleanup(self, project_id: int, job_id: str):
                 select(Chunk).where(Chunk.project_id == project_id).order_by(Chunk.index)
             ).all()
 
-            # folder name used on disk
-            project_name = _safe_name(
-                next((c.project_name for c in chunks if c.project_name), None) or project.title
-            )
+            # folder name used on disk (no fallback to the title: it could match other projects' files)
+            project_name = _safe_name(next((c.project_name for c in chunks if c.project_name), None))
             prefix = f"projects/{project_id}"
+            video_ref = f"r2://{video_bucket}/{prefix}"
 
             uploaded = 0
             total = len(chunks) * 2 + 1  # video + audio per chunk + cover
@@ -202,30 +209,29 @@ def migrate_and_cleanup(self, project_id: int, job_id: str):
                 uploaded += 1
 
                 session.add(c)
-                log_step(job_id, "migrate & clean up", "uploading", fraction=0.8 * uploaded / total)
+                log_step(job_id, MIGRATE_STAGE, "uploading", fraction=0.8 * uploaded / total)
 
             if project.cover and not _is_remote(project.cover):
                 key = f"{prefix}/cover{Path(project.cover).suffix or '.jpg'}"
                 project.cover = _upload(client, cover_bucket, project.cover, key)
             uploaded += 1
 
+            project.video_path = video_ref  # was the local folder, which is deleted below
             project.updated_at = now()
             session.add(project)
             session.commit()  # only commit after every upload succeeded
 
         # ---- 2. cleanup local files (only reached if uploads + commit succeeded) ----
-        log_step(job_id, "migrate & clean up", "cleaning", fraction=0.9)
-        removed_dirs = sum(
-            _rm_dir(Path(base), project_name)
-            for base in (OUTPUT_VIDEO_DIR, VIDEO_ASSET, AUDIO_DIR)
-        )
+        log_step(job_id, MIGRATE_STAGE, "cleaning", fraction=0.9)
+        removed_dirs = sum(_rm_dir(Path(base), project_name) for base in (OUTPUT_VIDEO_DIR, AUDIO_DIR))
+        removed_dirs += _rm_dirs_starting_with(Path(VIDEO_ASSET), project_name)
         removed_files = sum(
             _rm_files_containing(Path(base), project_name)
             for base in (PROCESS_PDF_DIR, JSON_DIR, IMAGES_DIR)
         )
 
         result = {
-            "dir": prefix,
+            "dir": video_ref,
             "project_id": project_id,
             "project_name": project_name,
             "removed_dirs": removed_dirs,
@@ -237,8 +243,7 @@ def migrate_and_cleanup(self, project_id: int, job_id: str):
         fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
         raise
 
-    log_step(job_id, "migrate & clean up", "finished", msg=result["dir"], fraction=1.0)
+    log_step(job_id, MIGRATE_STAGE, "finished", msg=result["dir"], fraction=1.0)
     update_task(job_id, status="done", percent=100, video_path=result["dir"])
     return result
-
 

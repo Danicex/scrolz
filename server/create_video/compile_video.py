@@ -438,7 +438,7 @@ def compile_video(json_path, project_id:int, progress=None):
     progress(STAGE, "rendering", msg=f"done: {len(videos)} video(s) in {out_dir}", fraction=1.0)
 
     with Session(engine) as session:
-        db_result = update_chunk_video_url(project_name, session)
+        db_result = update_chunk_video_url(project_id, project_name, session)
 
     return {
         "dir": out_dir,
@@ -456,14 +456,13 @@ def safe_name(key) -> str:
     return re.sub(r"[^\w.-]+", "_", str(key))
 
 
-def update_chunk_video_url(project_name: str, session: Session) -> dict:
-    project = session.exec(select(Project).where(Project.title == project_name)).first()
+def update_chunk_video_url(project_id: int, project_name: str, session: Session) -> dict:
+    project = session.get(Project, project_id)
     if not project:
-        raise ValueError(f"Project '{project_name}' not found")
+        raise ValueError(f"Project {project_id} not found")
 
-    # Sanitize project_name if used in file paths
-    safe_project_dir = safe_name(project_name)
-    video_dir = Path(OUTPUT_VIDEO_DIR) / safe_project_dir
+    video_dir = Path(OUTPUT_VIDEO_DIR) / safe_name(project_name)
+    # ...rest of the function stays the same
     
     if not video_dir.is_dir():
         raise FileNotFoundError(f"Video directory not found: {video_dir}")

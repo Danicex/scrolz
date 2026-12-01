@@ -6,8 +6,8 @@ import '../../core/utils/api_helper.dart';
 import '../../models/library_models.dart';
 import '../ai_chat/chat_screen.dart'; // adjust if your chat screen lives elsewhere
 import 'listen_to_audio.dart';
-import 'play_video.dart';
 import 'quiz.dart';
+import '../feed/feed_screen.dart';
 
 enum _ReaderAction {
   audio('Play audio', Icons.play_circle_outline),
@@ -102,12 +102,13 @@ class _ReaderScreenState extends State<ReaderScreen>
     });
 
     final res = await ApiHelper.get<List<Chunk>>(
-      '/library/chunks',
-      query: {'project_id': widget.project.id},
+      '/project/${widget.project.id}/content',
       parser: (json) {
-        final list = extractList(json)
-            .map((e) => Chunk.fromJson(Map<String, dynamic>.from(e as Map)))
-            .toList();
+        final list = <Chunk>[
+          for (final e in Map<String, dynamic>.from(json as Map).entries)
+            Chunk.fromContent(
+                widget.project.id, e.key, Map<String, dynamic>.from(e.value as Map)),
+        ];
         list.sort((a, b) => a.index.compareTo(b.index));
         return list;
       },
@@ -511,13 +512,20 @@ class _ReaderScreenState extends State<ReaderScreen>
           tracks: [AudioTrack(title: 'Part ${chunk.index}', url: url)],
         ));
 
-      case _ReaderAction.video:
-        final url = chunk.videoFullUrl ?? widget.project.videoUrl;
-        if (url == null) return _toast('No video available.');
-        _push(PlayVideoScreen(
-          title: widget.project.title,
-          url: url,
-        ));
+        case _ReaderAction.video:
+        // every part's video from the selected part onward, as a reel feed
+        final items = [
+          for (final c in _chunks.where((c) => c.index >= chunk.index))
+            if (c.videoFullUrl != null)
+              FeedItem(
+                title: c.summarizedText ?? 'Part ${c.index}',
+                videoUrl: c.videoFullUrl!,
+                userName: widget.project.title,
+                thumbnail: widget.project.coverUrl,
+              ),
+        ];
+        if (items.isEmpty) return _toast('No video available.');
+        _push(FeedScreen(items: items, asPage: true));
 
       case _ReaderAction.quiz:
         if (chunk.quiz.isEmpty) return _toast('No quiz for this part yet.');

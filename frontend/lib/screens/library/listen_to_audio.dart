@@ -7,7 +7,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
-
+import 'package:just_audio_background/just_audio_background.dart';
 import '../../core/theme/app_theme.dart';
 
 enum AudioMode { audio, podcast }
@@ -76,8 +76,17 @@ class _ListenToAudioScreenState extends State<ListenToAudioScreen> {
       await _player.setAudioSource(
         ConcatenatingAudioSource(
           children: [
-            for (final t in widget.tracks) AudioSource.uri(Uri.parse(t.url)),
-          ],
+            for (var i = 0; i < widget.tracks.length; i++)
+              AudioSource.uri(
+                Uri.parse(widget.tracks[i].url),
+                tag: MediaItem(
+                  id: '${widget.title}-$i',
+                  album: widget.title,
+                  title: widget.tracks[i].title,
+                  artist: widget.tracks[i].subtitle,
+                  artUri: widget.coverUrl == null ? null : Uri.parse(widget.coverUrl!),
+                ),
+              ),          ],
         ),
         initialIndex: widget.initialIndex.clamp(0, widget.tracks.length - 1),
         initialPosition: Duration.zero,

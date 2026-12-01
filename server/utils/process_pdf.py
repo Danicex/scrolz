@@ -3,13 +3,13 @@ import os
 import re
 from datetime import datetime
 
-import fitz  # pymupdf
+import pymupdf
 from sqlmodel import Session
 
 import crud
 from config import IMAGES_DIR, JSON_DIR
 from database import engine
-from utils.convert_tts import convert_to_speech
+from server.create_audo.convert_tts import convert_to_speech
 from utils.progress import no_progress
 from utils.use_llm import convert_to_quiz, summarize_text
 
@@ -37,7 +37,7 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
     progress = progress or no_progress
     progress(STAGE, "reading_pdf", msg=filename, fraction=0.0)
 
-    doc = fitz.open(pdf_path)
+    doc = pymupdf.open(pdf_path)
     try:
         if doc.page_count == 0:
             raise ValueError("This PDF has no pages.")
@@ -114,7 +114,7 @@ def save_json(json_path, data):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
-def loop_through_chunk(json_path: str, name: str, project_id: int,project_name: str, progress=None) -> int:
+def loop_through_chunk(json_path: str, name: str, project_id: int, progress=None) -> int:
     """Add summary/quiz/audio to every chunk, then insert the chunks into the database.
     The json is saved after every chunk. Returns the number of chunks inserted."""
     progress = progress or no_progress
@@ -134,8 +134,7 @@ def loop_through_chunk(json_path: str, name: str, project_id: int,project_name: 
         step(i, 1, key, "quiz")
         chunk["quiz"] = convert_to_quiz(text)
         step(i, 2, key, "audio")
-        chunk["audio"] = convert_to_speech(text, f"{key}", project_name)
-
+        chunk["audio"] = convert_to_speech(text, key, name)
         chunk["project_name"] = name
         save_json(json_path, chunks)
 

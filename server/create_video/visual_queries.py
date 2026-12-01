@@ -39,7 +39,7 @@ Hard rules for every query:
 - NO verbs, NO adjectives that are really verbs, NO -ing words used as actions, no adverbs, no pronouns, no articles, no punctuation.
 - Never "man running" or "people laughing". Use the nouns: "marathon", "friends".
 - Abstract idea (freedom, growth)? Pick the most common concrete noun that stands for it ("bird", "plant").
-- Pick whatever best shows the beat; type is "video" when motion helps, otherwise "image".
+- Use type "image" for most beats (about 4 out of 5). Use "video" only when real motion is the point (waves, traffic, crowds), and never for two beats in a row.
 - Different neighbouring beats should get different queries when the narration moves on.
 
 Answer with JSON only, no other text, one object per beat:
@@ -109,6 +109,20 @@ def _parse(raw):
 def _beat_lines(beats):
     return "\n".join(f"{b['i']}: {b['text']}" for b in beats)
 
+VIDEO_SHARE = 0.2  # at most this share of the beats may be videos
+
+
+def limit_videos(items):
+    """Mostly images: cap videos at VIDEO_SHARE of the beats and never put two in a row."""
+    allowed = max(1, int(len(items) * VIDEO_SHARE)) if items else 0
+    used, prev_video = 0, False
+    for item in items:
+        if item["type"] == "video" and (used >= allowed or prev_video):
+            item["type"] = "image"
+        if item["type"] == "video":
+            used += 1
+        prev_video = item["type"] == "video"
+    return items
 
 def queries_for_beats(beats):
     """[{"i", "query", "type"}] - one per beat, in beat order. Never raises."""
@@ -131,6 +145,6 @@ def queries_for_beats(beats):
         query = clean(a.get("query", ""))
         if not is_noun_query(query):
             query = from_text(b["text"])
-        kind = a.get("type") if a.get("type") in ("image", "video") else "video"
+        kind = a.get("type") if a.get("type") in ("image", "video") else "image"
         out.append({"i": b["i"], "query": query, "type": kind})
-    return out
+    return limit_videos(out)

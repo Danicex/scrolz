@@ -54,8 +54,9 @@ def convert_to_speech(text, filename, project_name):
     if not parts:
         raise ValueError(f"No audio generated for {filename!r} (empty text?)")
 
-    out_path = os.path.join(AUDIO_DIR, f"{project_name}_{random.randint(100000, 999999)}", f"{filename}.wav")
-    
+    out_dir = os.path.join(AUDIO_DIR, project_name)
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, f"{filename}.wav")
 
     sf.write(out_path, np.concatenate(parts), rate)
     return out_path

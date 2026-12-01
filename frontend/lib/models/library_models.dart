@@ -2,9 +2,12 @@ import '../core/utils/api_helper.dart';
 
 String? _absolute(String? path) {
   if (path == null || path.isEmpty) return null;
+  if (path.startsWith('r2://')) return null; // storage reference, not a link
   if (path.startsWith('http')) return path;
   return '${ApiHelper.mediaBaseUrl}/${path.startsWith('/') ? path.substring(1) : path}';
 }
+
+String? mediaUrl(String? path) => _absolute(path);
 
 List<dynamic> extractList(dynamic json,
     [List<String> keys = const ['data', 'items', 'results', 'projects', 'chunks']]) {
@@ -78,17 +81,22 @@ class Chunk {
   String? get audioUrl => _absolute(audio);
   String? get videoFullUrl => _absolute(videoUrl);
 
-  factory Chunk.fromJson(Map<String, dynamic> j) => Chunk(
-        id: j['id'] as int,
-        projectId: j['project_id'] as int,
-        index: j['index'] as int,
-        key: (j['key'] ?? 'chunk_${j['index']}').toString(),
-        text: (j['text'] ?? '').toString(),
-        summarizedText: j['summarized_text'] as String?,
-        audio: j['audio'] as String?,
-        quiz: ((j['quiz'] as List?) ?? const [])
-            .map((e) => Map<String, dynamic>.from(e as Map))
-            .toList(),
-        videoUrl: j['video_url'] as String?,
-      );
+    /// One entry of GET /project/{id}/content:
+  factory Chunk.fromContent(int projectId, String key, Map<String, dynamic> j) {
+    final index =
+        int.tryParse(RegExp(r'\d+').firstMatch(key)?.group(0) ?? '') ?? 0;
+    return Chunk(
+      id: index, // the endpoint sends no database id, so the part number stands in
+      projectId: projectId,
+      index: index,
+      key: key,
+      text: (j['text'] ?? '').toString(),
+      summarizedText: j['summarized_text'] as String?,
+      audio: j['audio'] as String?,
+      quiz: ((j['quiz'] as List?) ?? const [])
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList(),
+      videoUrl: j['video_url'] as String?,
+    );
+  }
 }
