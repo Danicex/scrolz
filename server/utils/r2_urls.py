@@ -35,6 +35,7 @@ def r2_url(ref):
 def project_out(project):
     d = project.model_dump()
     d["cover"] = r2_url(d.get("cover"))
+    d["podcast_path"] = r2_url(d.get("podcast_path"))
     # video_path is a folder (r2://bucket/projects/1), not a file: use each chunk's video_url instead
     return d
 

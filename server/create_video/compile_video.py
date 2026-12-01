@@ -366,13 +366,18 @@ def build_chunk(key, chunk, project_name, playlist, tmp, progress=no_progress, i
 
 
 # ---------- everything ----------
-def compile_video(json_path, project_id:int, progress=None):
+def compile_video(json_path, project_id:int, progress=None, chunks=None):
+    """chunks: {"chunk_1": {"text", "audio", "project_name"}, ...}. When given (the video module reads them
+    from the database) the json file is not read; json_path is then only used for the project name."""
     progress = progress or no_progress
     project_name = os.path.splitext(os.path.basename(json_path))[0]
     progress(STAGE, "loading", msg=json_path, fraction=0.0)
 
-    with open(json_path, encoding="utf-8") as f:
-        data = json.load(f)
+    if chunks is not None:
+        data = chunks
+    else:
+        with open(json_path, encoding="utf-8") as f:
+            data = json.load(f)
     if not data:
         raise ValueError("The json has no chunks, nothing to make a video from.")
 

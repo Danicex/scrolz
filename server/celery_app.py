@@ -7,7 +7,15 @@ celery_app = Celery(
     "scrolz",
     broker=REDIS_URL,
     backend=REDIS_URL,
-    include=["task.task"],  # without this the worker doesn't know the tasks
+    include=[  # without this the worker doesn't know the tasks (one tasks.py per module)
+        "modules.ingest.tasks",
+        "modules.quiz.tasks",
+        "modules.flashcard.tasks",
+        "modules.tts.tasks",
+        "modules.podcast.tasks",
+        "modules.video.tasks",
+        "modules.storage.tasks",
+    ],
 )
 
 celery_app.conf.update(

@@ -1,3 +1,8 @@
+"""Stage 0, always runs: pdf -> cover, title, text, images -> chunks -> summary -> database.
+
+The optional things (tts, quiz, flashcard, podcast, video) are NOT done here any more:
+they are separate modules under modules/, started after this one finishes.
+"""
 import json
 import os
 import re
@@ -9,9 +14,8 @@ from sqlmodel import Session
 import crud
 from config import IMAGES_DIR, JSON_DIR
 from database import engine
-from server.create_audo.convert_tts import convert_to_speech
 from utils.progress import no_progress
-from utils.use_llm import convert_to_quiz, summarize_text
+from utils.use_llm import summarize_text
 
 MIN_IMAGE_SIZE = 200  # skip tiny embedded images (logos, icons)
 STAGE = "processing_pdf"
@@ -23,16 +27,16 @@ def make_name(title):
     return f"{safe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
 
-def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
-    """Extract cover, title, text, images -> chunk -> summary/quiz/audio -> database.
+def process_pdf(pdf_path, filename, user_id: int, progress=None):
+    """Extract cover, title, text, images -> chunk -> summary -> database.
     Returns a dict (title, cover, images, json_path, project_id).
 
     Order of events:
       1. read the pdf (cover + images saved in images/)
       2. json file created      (json/<name>.json, only "text" per chunk)
       3. project row created    (database, no chunks yet)
-      4. every chunk gets summary, quiz, audio  (the json is re-saved after each chunk)
-      5. chunk rows inserted    (database, all at once)
+      4. every chunk gets a summary  (the json is re-saved after each chunk)
+      5. chunk rows inserted    (database, all at once; the modules fill in their own columns later)
     """
     progress = progress or no_progress
     progress(STAGE, "reading_pdf", msg=filename, fraction=0.0)
@@ -48,7 +52,7 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
         # cover image = first page rendered as png
         cover_path = os.path.join(IMAGES_DIR, f"{name}_cover.png")
         doc[0].get_pixmap(dpi=100).save(cover_path)
-        
+
         # text + embedded images
         text, image_paths = "", []
         for page_num, page in enumerate(doc, start=1):
@@ -69,7 +73,7 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
     if not text.strip():
         raise ValueError("No text found in this PDF. Scanned PDFs need OCR first.")
 
-    progress(STAGE, "pdf_read", msg=f"{len(text.split())} words, {len(image_paths)} images", fraction=0.03)
+    progress(STAGE, "pdf_read", msg=f"{len(text.split())} words, {len(image_paths)} images", fraction=0.1)
 
     json_path = convert_to_chunk(text, name)
 
@@ -77,13 +81,13 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
         project = crud.create_project(session, title, json_path, user_id, cover_path)
         project_id = project.id
 
-    progress(STAGE, "project_created", msg=f"project_id={project_id}, json={json_path}", fraction=0.05)
+    progress(STAGE, "project_created", msg=f"project_id={project_id}, json={json_path}", fraction=0.15)
 
     try:
         loop_through_chunk(json_path, name, project_id, progress)
     except Exception:
         # don't leave a project with no content in the user's library.
-        # The json and audio files stay on disk, so you can see how far it got.
+        # The json stays on disk, so you can see how far it got.
         with Session(engine) as session:
             crud.delete_project(session, project_id, remove_files=False)
         raise
@@ -115,7 +119,7 @@ def save_json(json_path, data):
 
 
 def loop_through_chunk(json_path: str, name: str, project_id: int, progress=None) -> int:
-    """Add summary/quiz/audio to every chunk, then insert the chunks into the database.
+    """Add a summary to every chunk, then insert the chunks into the database.
     The json is saved after every chunk. Returns the number of chunks inserted."""
     progress = progress or no_progress
 
@@ -123,18 +127,9 @@ def loop_through_chunk(json_path: str, name: str, project_id: int, progress=None
         chunks = json.load(f)
     total = len(chunks)
 
-    def step(i, k, key, label):  # k = 0, 1, 2 (summary, quiz, audio)
-        progress(STAGE, label, chunk=i, total=total, msg=key, fraction=0.05 + 0.9 * ((i - 1) * 3 + k) / (3 * total))
-
     for i, (key, chunk) in enumerate(chunks.items(), start=1):
-        text = chunk["text"]
-
-        step(i, 0, key, "summary")
-        chunk["summarized_text"] = summarize_text(text)
-        step(i, 1, key, "quiz")
-        chunk["quiz"] = convert_to_quiz(text)
-        step(i, 2, key, "audio")
-        chunk["audio"] = convert_to_speech(text, key, name)
+        progress(STAGE, "summary", chunk=i, total=total, msg=key, fraction=0.15 + 0.8 * (i - 1) / total)
+        chunk["summarized_text"] = summarize_text(chunk["text"])
         chunk["project_name"] = name
         save_json(json_path, chunks)
 

@@ -96,11 +96,16 @@ def delete_project(session: Session, project_id: int, remove_files: bool = True)
         return False
 
     # chunks point at the project, so they must go first
+    json_path = project.json_path  # read before the row is deleted
     for chunk in session.exec(select(Chunk).where(Chunk.project_id == project_id)).all():
         session.delete(chunk)
+    session.flush()  # chunks first, then the project row
+    session.delete(project)
+    session.commit()
 
-    if remove_files and os.path.exists(project.json_path):
-        os.remove(project.json_path)
+    if remove_files and os.path.exists(json_path):
+        os.remove(json_path)
+    return True
 
 
 # ---------- chunks ----------
@@ -134,7 +139,33 @@ def insert_chunks(session: Session, project_id: int, chunks: dict) -> int:
     return count
 
 def get_project_chunks(session, project_id):
-    return session.exec(select(Chunk).where(Chunk.project_id == project_id)).all()
+    return session.exec(select(Chunk).where(Chunk.project_id == project_id).order_by(Chunk.index)).all()
+
+
+def update_chunk(session: Session, chunk_id: int, **fields):
+    """Set columns on one chunk and commit, e.g. update_chunk(session, c.id, audio=path).
+    Each module commits per chunk, so a failure half way keeps the chunks that were finished."""
+    chunk = session.get(Chunk, chunk_id)
+    if not chunk:
+        return None
+    for name, value in fields.items():
+        setattr(chunk, name, value)
+    session.add(chunk)
+    session.commit()
+    session.refresh(chunk)
+    return chunk
+
+
+def set_podcast_path(session: Session, project_id: int, podcast_path: str):
+    project = session.get(Project, project_id)
+    if not project:
+        return None
+    project.podcast_path = podcast_path
+    project.updated_at = now()
+    session.add(project)
+    session.commit()
+    session.refresh(project)
+    return project
 
 def read_object(obj_name: str, session: SessionDep, limit: int = 100):
     """

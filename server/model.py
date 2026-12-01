@@ -132,7 +132,8 @@ class Project(SQLModel, table=True):
     json_path: str
     user_id: int = Field(foreign_key="users.id", index=True)
     cover: Optional[str] = None
-    video_path: Optional[str] = None 
+    video_path: Optional[str] = None
+    podcast_path: Optional[str] = None  # one audio file for the whole project (podcast module)
     created_at: datetime = Field(default_factory=now)
     updated_at: datetime = Field(default_factory=now)
 
@@ -151,7 +152,8 @@ class Chunk(SQLModel, table=True):
     summarized_text: Optional[str] = None
     audio: Optional[str] = None  
     quiz: List[dict] = Field(default_factory=list, sa_column=Column(JSON))
-    project_name: Optional[str] = None  
+    flashcards: List[dict] = Field(default_factory=list, sa_column=Column(JSON))  # [{"front", "back"}]
+    project_name: Optional[str] = None
     video_url: Optional[str] = None
     project: Optional[Project] = Relationship(back_populates="chunks")
     

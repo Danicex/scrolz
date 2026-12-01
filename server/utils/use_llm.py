@@ -47,19 +47,6 @@ def summarize_text(text):
     return ask_llm("Summarize this text in 2-3 sentences:\n\n" + text)
 
 
-def convert_to_quiz(text):
-    """List of {"question", "options", "answer"}."""
-    quiz = ask_llm_json(
-        "Write 3 multiple-choice questions based on the text below. "
-        "Reply with ONLY a JSON array, no other text, like this:\n"
-        '[{"question": "...", "options": ["A text", "B text", "C text", "D text"], "answer": "A"}]\n\n'
-        "Text:\n" + text
-    )
-    if not isinstance(quiz, list):
-        return []
-    return [q for q in quiz if isinstance(q, dict) and "question" in q]
-
-
 def generate_visuals(text):
     """Search ideas for stock footage: [{"query": "city traffic", "type": "image" | "video"}, ...]"""
     ideas = ask_llm_json(

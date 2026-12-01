@@ -12,7 +12,7 @@ from sqlmodel import Session, select
 
 from database import engine
 from model import Project
-from task.task import migrate_and_cleanup
+from modules.storage.tasks import run as migrate_and_cleanup
 from task.task_status import init_task, log_step, update_task
 
 
@@ -39,7 +39,7 @@ def main():
 
     if "--no-queue" in sys.argv:
         return
-    migrate_and_cleanup.delay(project_id, task_id)
+    migrate_and_cleanup.delay(task_id, project_id)
     print("migrate_and_cleanup queued. Watch the worker log, or poll your status endpoint with this task id.")
 
 

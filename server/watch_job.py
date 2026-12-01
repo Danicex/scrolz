@@ -33,8 +33,12 @@ def watch(task_id, base_url="http://localhost:8000", interval=2.0, get=requests.
             out(f"          {percent:5.1f}%  rendering: {cur.get('msg')}")
         last_percent = percent
 
-        if task["status"] == "done":
-            out(f"DONE  video: {task.get('video_path')}   project_id: {task.get('project_id')}")
+        if task["status"] in ("done", "partial"):
+            label = "DONE" if task["status"] == "done" else "DONE, BUT SOME MODULES FAILED"
+            out(f"{label}  project_id: {task.get('project_id')}   video: {task.get('video_path') or '-'}")
+            for name, state in (task.get("modules") or {}).items():
+                why = (task.get("module_errors") or {}).get(name)
+                out(f"   {name:<10} {state}" + (f"   {why}" if why else ""))
             return task
         if task["status"] == "failed":
             at = task.get("failed_at") or {}
