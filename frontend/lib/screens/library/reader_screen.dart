@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/utils/api_helper.dart';
 import '../../models/library_models.dart';
+import '../../models/user_models.dart' show ActivityType;
 import '../ai_chat/chat_screen.dart'; // adjust if your chat screen lives elsewhere
 import 'listen_to_audio.dart';
 import 'quiz.dart';
@@ -90,6 +91,16 @@ class _ReaderScreenState extends State<ReaderScreen>
     _scrollCtrl.addListener(_syncCurrentFromScroll);
     _loadSettings();
     _load();
+    _log(ActivityType.viewedProject);
+  }
+
+  /// Logs an activity for this project; `title` is always included.
+  void _log(String type, [Map<String, dynamic> extra = const {}]) {
+    ApiHelper.logActivity(
+      type,
+      projectId: widget.project.id,
+      data: {'title': widget.project.title, ...extra},
+    );
   }
 
   @override
@@ -554,6 +565,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       case _ReaderAction.audio:
         final url = chunk.audioUrl;
         if (url == null) return _toast('No audio for this part yet.');
+        _log(ActivityType.playedAudio, {'part': chunk.index});
         _push(ListenToAudioScreen(
           mode: AudioMode.audio,
           title: widget.project.title,
@@ -574,6 +586,7 @@ class _ReaderScreenState extends State<ReaderScreen>
               ),
         ];
         if (items.isEmpty) return _toast('No video available.');
+        _log(ActivityType.watchedVideo, {'part': chunk.index});
         _push(FeedScreen(items: items, asPage: true));
 
       case _ReaderAction.quiz:
@@ -581,6 +594,11 @@ class _ReaderScreenState extends State<ReaderScreen>
         _push(QuizScreen(
           title: 'Part ${chunk.index} quiz',
           questions: chunk.quiz,
+          onFinished: (score, total) => _log(ActivityType.tookQuiz, {
+            'part': chunk.index,
+            'score': score,
+            'total': total,
+          }),
         ));
 
       case _ReaderAction.podcast:
@@ -588,6 +606,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         final withAudio = _chunks.where((c) => c.audioUrl != null).toList();
         if (withAudio.isEmpty) return _toast('No audio available yet.');
         final start = withAudio.indexWhere((c) => c.index == chunk.index);
+        _log(ActivityType.playedPodcast, {'part': chunk.index});
         _push(ListenToAudioScreen(
           mode: AudioMode.podcast,
           title: widget.project.title,

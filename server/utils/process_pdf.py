@@ -88,6 +88,13 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
             crud.delete_project(session, project_id, remove_files=False)
         raise
 
+    # only log once processing worked, so failed uploads don't show as "created"
+    with Session(engine) as session:
+        crud.log_activity(
+            session, user_id, crud.ActivityType.CREATED_PROJECT,
+            project_id=project_id, data={"title": title},
+        )
+
     return {
         "title": title,
         "cover": cover_path,

@@ -113,25 +113,59 @@ class UserBilling {
   }
 }
 
+/// Matches ActivityType in the backend (server/model.py).
+class ActivityType {
+  static const viewedProject = 'viewed_project';
+  static const createdProject = 'created_project';
+  static const playedPodcast = 'played_podcast';
+  static const playedAudio = 'played_audio';
+  static const watchedVideo = 'watched_video';
+  static const tookQuiz = 'took_quiz';
+  static const other = 'other';
+}
+
 class UserActivity {
   final int id;
+  final String type; // one of ActivityType
+  final int? projectId;
   final String action;
+  final Map<String, dynamic> data; // type-specific extras
   final String status; // raw, lower-cased
   final DateTime? createdAt;
 
   const UserActivity({
     required this.id,
+    required this.type,
     required this.action,
     required this.status,
+    this.projectId,
+    this.data = const {},
     this.createdAt,
   });
 
   factory UserActivity.fromJson(Map<String, dynamic> m) => UserActivity(
         id: (m['id'] as num?)?.toInt() ?? 0,
+        type: m['type'] as String? ?? ActivityType.other,
+        projectId: (m['project_id'] as num?)?.toInt(),
         action: m['action'] as String? ?? '',
+        data: m['data'] is Map ? Map<String, dynamic>.from(m['data'] as Map) : const {},
         status: (m['status']?.toString() ?? 'completed').toLowerCase(),
         createdAt: _date(m['created_at']),
       );
+
+  /// Project title saved with the event, if any.
+  String? get projectTitle => data['title'] as String?;
+
+  /// Second line under the title, built from `data`.
+  String get details {
+    final parts = <String>[
+      if (projectTitle != null) projectTitle!,
+      if (data['part'] != null) 'Part ${data['part']}',
+      if (data['score'] != null && data['total'] != null)
+        'Score ${data['score']}/${data['total']}',
+    ];
+    return parts.join(' · ');
+  }
 
   /// Accepts a bare list, or {"activities": [...]} / {"data": [...]} / {"items": [...]}.
   static List<UserActivity> listFromJson(dynamic json) {

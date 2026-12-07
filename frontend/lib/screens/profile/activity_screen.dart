@@ -45,6 +45,21 @@ class _ActivityTile extends StatelessWidget {
   final UserActivity item;
 
   IconData get _icon {
+    switch (item.type) {
+      case ActivityType.viewedProject:
+        return Icons.menu_book_outlined;
+      case ActivityType.createdProject:
+        return Icons.upload_file_outlined;
+      case ActivityType.playedPodcast:
+        return Icons.podcasts;
+      case ActivityType.playedAudio:
+        return Icons.headphones_outlined;
+      case ActivityType.watchedVideo:
+        return Icons.smart_display_outlined;
+      case ActivityType.tookQuiz:
+        return Icons.quiz_outlined;
+    }
+    // old rows logged before activity types existed
     final a = item.action.toLowerCase();
     if (a.contains('video')) return Icons.movie_creation_outlined;
     if (a.contains('token') || a.contains('top')) return Icons.toll_outlined;
@@ -74,6 +89,13 @@ class _ActivityTile extends StatelessWidget {
                 Text(item.action,
                     style: const TextStyle(
                         fontWeight: FontWeight.w600, fontSize: 15)),
+                if (item.details.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(item.details,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: AppColors.textSecondary, fontSize: 13)),
+                ],
                 const SizedBox(height: 2),
                 Text(formatDate(item.createdAt),
                     style: TextStyle(color: AppColors.textSecondary, fontSize: 13)),

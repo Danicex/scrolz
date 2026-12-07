@@ -57,6 +57,16 @@ class ActivityStatus(str, Enum):
     FAILED = "failed"
 
 
+class ActivityType(str, Enum):
+    VIEWED_PROJECT = "viewed_project"
+    CREATED_PROJECT = "created_project"
+    PLAYED_PODCAST = "played_podcast"
+    PLAYED_AUDIO = "played_audio"
+    WATCHED_VIDEO = "watched_video"
+    TOOK_QUIZ = "took_quiz"
+    OTHER = "other"  # old rows / one-off events (e.g. token top-ups)
+
+
 class User(SQLModel, table=True):
     __tablename__ = "users"
 
@@ -117,7 +127,14 @@ class UserActivity(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
 
-    action: str  # e.g., "Generated Video", "Topped up 500 tokens"
+    # what kind of event this is; drives the icon/subtitle in the app.
+    # Stored as plain text (not a Postgres enum) so adding a type needs no migration.
+    type: str = Field(default=ActivityType.OTHER.value, index=True)
+    # plain int, not a foreign key: the log entry survives if the project is deleted
+    project_id: Optional[int] = Field(default=None, index=True)
+    action: str  # human title, e.g. "Took a quiz"
+    # anything type-specific, e.g. {"title": ..., "score": 4, "total": 5}
+    data: dict = Field(default_factory=dict, sa_column=Column(JSON))
     created_at: datetime = Field(default_factory=now)
     status: ActivityStatus = Field(default=ActivityStatus.COMPLETED)
 

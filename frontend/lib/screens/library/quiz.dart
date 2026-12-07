@@ -110,9 +110,17 @@ const List<Map<String, dynamic>> kDummyQuiz = [
 
 // ----------------------------------------------------------------- screen
 class QuizScreen extends StatefulWidget {
-  const QuizScreen({super.key, required this.title, required this.questions});
+  const QuizScreen({
+    super.key,
+    required this.title,
+    required this.questions,
+    this.onFinished,
+  });
 
   final String title;
+
+  /// Called once each time the user reaches the result page.
+  final void Function(int score, int total)? onFinished;
 
   /// Raw `chunk.quiz` data. Maps are parsed with [QuizQuestion.fromJson].
   final List<dynamic> questions;
@@ -164,6 +172,7 @@ class _QuizScreenState extends State<QuizScreen> {
   void _next() {
     if (_index >= _questions.length - 1) {
       setState(() => _finished = true);
+      widget.onFinished?.call(_score, _questions.length);
     } else {
       setState(() {
         _index++;

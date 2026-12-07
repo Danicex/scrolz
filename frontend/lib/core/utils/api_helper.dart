@@ -109,6 +109,22 @@ class ApiHelper {
     await _storage.delete(key: _tokenKey);
   }
 
+  /// Fire-and-forget activity log. Never shows a loader or an error,
+  /// so a failed log never gets in the user's way.
+  /// type: one of ActivityType in models/user_models.dart.
+  static void logActivity(
+    String type, {
+    int? projectId,
+    Map<String, dynamic> data = const {},
+  }) {
+    post<void>(
+      '/user/activity',
+      body: {'type': type, 'project_id': projectId, 'data': data},
+      showLoader: false,
+      showError: false,
+    );
+  }
+
   // ------------------------------------------------------------------ CRUD
   static Future<ApiResult<T>> get<T>(
     String path, {

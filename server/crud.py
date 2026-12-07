@@ -4,7 +4,7 @@ from typing import Optional
 from sqlmodel import Session, select
 from database import SessionDep
 from model import Chunk, Project, User, Settings, now
-from model import Chunk, Project, User, UserSettings, UserBilling, ChatMessage, UserActivity, Saved, now
+from model import Chunk, Project, User, UserSettings, UserBilling, ChatMessage, UserActivity, ActivityType, Saved, now
 
 obj_map = {
     "project": Project,
@@ -295,21 +295,64 @@ def get_or_create_user_billing(session: Session, user_id: int):
     return billing
 
 
-def list_user_activities(session: Session, user_id: int, limit: int = 50, offset: int = 0):
-    return session.exec(
-        select(UserActivity)
-        .where(UserActivity.user_id == user_id)
-        .order_by(UserActivity.created_at.desc())
-        .offset(offset)
-        .limit(limit)
-    ).all()
+def list_user_activities(
+    session: Session, user_id: int, limit: int = 50, offset: int = 0, type: Optional[str] = None
+):
+    stmt = select(UserActivity).where(UserActivity.user_id == user_id)
+    if type:
+        stmt = stmt.where(UserActivity.type == type)
+    stmt = stmt.order_by(UserActivity.created_at.desc()).offset(offset).limit(limit)
+    return session.exec(stmt).all()
 
 
-def log_activity(session: Session, user_id: int, action: str, status: str = "completed"):
-    """Call this from other endpoints, e.g. log_activity(session, uid, "Generated Video")."""
-    _, activity = create_data(
-        "activity", {"user_id": user_id, "action": action, "status": status}, session
+ACTIVITY_TITLES = {
+    ActivityType.VIEWED_PROJECT: "Opened a project",
+    ActivityType.CREATED_PROJECT: "Created a project",
+    ActivityType.PLAYED_PODCAST: "Listened to a podcast",
+    ActivityType.PLAYED_AUDIO: "Listened to audio",
+    ActivityType.WATCHED_VIDEO: "Watched a video",
+    ActivityType.TOOK_QUIZ: "Took a quiz",
+    ActivityType.OTHER: "Activity",
+}
+
+
+def log_activity(
+    session: Session,
+    user_id: int,
+    type: ActivityType = ActivityType.OTHER,
+    project_id: Optional[int] = None,
+    data: Optional[dict] = None,
+    action: Optional[str] = None,
+    status: str = "completed",
+):
+    """Call from any endpoint/task, e.g.
+    log_activity(session, uid, ActivityType.TOOK_QUIZ, project_id=3, data={"score": 4, "total": 5})
+    """
+    type = ActivityType(type)
+
+    # "viewed project" is a "last viewed" list: keep one row per project, moved to the top.
+    if type == ActivityType.VIEWED_PROJECT and project_id is not None:
+        old = session.exec(
+            select(UserActivity).where(
+                UserActivity.user_id == user_id,
+                UserActivity.type == type.value,
+                UserActivity.project_id == project_id,
+            )
+        ).all()
+        for row in old:
+            session.delete(row)
+
+    activity = UserActivity(
+        user_id=user_id,
+        type=type.value,
+        project_id=project_id,
+        action=action or ACTIVITY_TITLES[type],
+        data=data or {},
+        status=status,
     )
+    session.add(activity)
+    session.commit()
+    session.refresh(activity)
     return activity
 
 # ---------- chat ----------

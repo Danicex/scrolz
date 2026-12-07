@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from authentication.auth import get_current_user
 from model import (
-    ActivityStatus, BgSoundOption, CaptionColorOption, CaptionFontOption,
+    ActivityStatus, ActivityType, BgSoundOption, CaptionColorOption, CaptionFontOption,
     VideoTemplateOption, VoiceOption,
 )
 
@@ -96,9 +96,18 @@ class BillingOut(BaseModel):
 class ActivityOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
+    type: str
+    project_id: Optional[int] = None
     action: str
+    data: dict = {}
     created_at: datetime
     status: ActivityStatus
+
+
+class ActivityIn(BaseModel):
+    type: ActivityType  # FastAPI rejects unknown types with a 422
+    project_id: Optional[int] = None
+    data: dict = {}  # e.g. {"title": "...", "part": 2, "score": 4, "total": 5}
 
 
 # ---------- endpoints ----------
@@ -128,8 +137,32 @@ def get_activities(
     user_id: int = Depends(get_current_user),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    type: Optional[ActivityType] = None,  # e.g. /user/activity?type=took_quiz
 ):
-    return crud.list_user_activities(session, user_id, limit, offset)
+    return crud.list_user_activities(
+        session, user_id, limit, offset, type.value if type else None
+    )
+
+
+@router.post("/activity", response_model=ActivityOut, status_code=201)
+def add_activity(
+    payload: ActivityIn,
+    session: SessionDep,
+    user_id: int = Depends(get_current_user),
+):
+    """The app calls this when the user opens a project, plays audio/podcast/video or finishes a quiz."""
+    return crud.log_activity(
+        session, user_id, payload.type, project_id=payload.project_id, data=payload.data
+    )
+
+
+@router.get("/activity/last_viewed", response_model=Optional[ActivityOut])
+def last_viewed(session: SessionDep, user_id: int = Depends(get_current_user)):
+    """Most recently opened project (for a "Continue reading" card). null if none."""
+    rows = crud.list_user_activities(
+        session, user_id, limit=1, type=ActivityType.VIEWED_PROJECT.value
+    )
+    return rows[0] if rows else None
 
 
 @router.get("/billing", response_model=BillingOut)
