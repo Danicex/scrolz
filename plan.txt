@@ -1,39 +1,21 @@
-play video  6
-play audio / podcast    6
-perform quiz    6 
-ask AI abt content  6
---------------------
-create video    1
-create pobcast   3
-handle billing
-log activities  4
-feed        5
-ai api 2
---------------------
-store resources on r2: video, audio, podcast, images    7
-clean temp files     7
+
 
 ------------------------------
-Pod cast
-Ai chat
-Store videos, audio, and cover image on r2
-Feed api / scroll ui
-Save
-Settings
-Billing
-Activities 
-Store text settings in local storage 
 
+Activities -- done but not tested: projects/quiz/last read/last watched/last listen:  podcast or audio
+activity_type: 
+body: text concat: {you watched activity_type}
+
+Ai chat -- done but not tested
+Podcast -- done but not tested
+Settings -- 
+Billing -- 
+
+
+------------------------
+more natural tts (sound should be natural), vituals to macth the content and context, make video look good. 
 
 
 Deploy backend 
 Test backend
 Test frontend launch on playstore
-
-
-DCOLOS24112630494
-DCOLOS24112620493
-DCOLOS24112610492
-DCOLOS24112630491
-DCOLOS24112660490
-DCOLOS23112610466

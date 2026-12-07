@@ -43,6 +43,7 @@ class _ChatScreenState extends State<ChatScreen> {
   final _scroll = ScrollController();
   final List<_Msg> _messages = [];
   bool _sending = false;
+  bool _loadingHistory = true;
 
   bool get _hasContext => (widget.contextText ?? '').trim().isNotEmpty;
 
@@ -59,6 +60,36 @@ class _ChatScreenState extends State<ChatScreen> {
   };
 
   @override
+  void initState() {
+    super.initState();
+    _loadHistory();
+  }
+
+  // --------------------------------------------------------------- history
+  Future<void> _loadHistory() async {
+    final res = await ApiHelper.get<List<_Msg>>(
+      '/chat/chat/history',
+      query: {
+        if (widget.projectId != null) 'project_id': widget.projectId,
+        if (widget.chunkId != null) 'chunk_id': widget.chunkId,
+      },
+      parser: (json) => [
+        for (final m in json as List) ...[
+          _Msg(_Role.user, m['question'] as String),
+          _Msg(_Role.assistant, m['answer'] as String),
+        ],
+      ],
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _loadingHistory = false;
+      _messages.addAll(res.data ?? []);
+    });
+    _scrollToEnd();
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     _scroll.dispose();
@@ -68,7 +99,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // ------------------------------------------------------------------ send
   Future<void> _send() async {
     final text = _controller.text.trim();
-    if (text.isEmpty || _sending) return;
+    if (text.isEmpty || _sending || _loadingHistory) return;
 
     setState(() {
       _messages.add(_Msg(_Role.user, text));
@@ -78,7 +109,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _scrollToEnd();
 
     final res = await ApiHelper.post<String>(
-      '/project/chat_history',
+      '/chat/chat',
       body: {
         'project_id': widget.projectId,
         'chunk_id': widget.chunkId,
@@ -137,7 +168,11 @@ class _ChatScreenState extends State<ChatScreen> {
       children: [
         if (_hasContext) _contextBanner(),
         Expanded(
-          child: _messages.isEmpty ? _emptyState() : _messageList(),
+          child: _loadingHistory
+              ? const Center(child: CircularProgressIndicator())
+              : _messages.isEmpty
+                  ? _emptyState()
+                  : _messageList(),
         ),
         _inputBar(),
         const SizedBox(height: 12),
@@ -355,7 +390,9 @@ class _ChatScreenState extends State<ChatScreen> {
             ValueListenableBuilder<TextEditingValue>(
               valueListenable: _controller,
               builder: (_, value, __) {
-                final canSend = value.text.trim().isNotEmpty && !_sending;
+                final canSend = value.text.trim().isNotEmpty &&
+                    !_sending &&
+                    !_loadingHistory;
                 return IconButton.filled(
                   onPressed: canSend ? _send : null,
                   style: IconButton.styleFrom(

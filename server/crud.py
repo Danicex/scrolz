@@ -4,12 +4,13 @@ from typing import Optional
 from sqlmodel import Session, select
 from database import SessionDep
 from model import Chunk, Project, User, Settings, now
-from model import Chunk, Project, User, UserSettings, UserBilling, UserActivity, now
+from model import Chunk, Project, User, UserSettings, UserBilling, ChatMessage, UserActivity, Saved, now
 
 obj_map = {
     "project": Project,
     "chunk": Chunk,
     "user": User,
+    "saved": Saved,
     "settings": UserSettings,
     "billing": UserBilling,
     "activity": UserActivity,
@@ -94,13 +95,18 @@ def delete_project(session: Session, project_id: int, remove_files: bool = True)
     project = session.get(Project, project_id)
     if not project:
         return False
+    
+    for message in session.exec(select(ChatMessage).where(ChatMessage.project_id == project_id)).all():
+        session.delete(message)
+    session.flush()  # children are removed before the project
 
-    # chunks point at the project, so they must go first
-    for chunk in session.exec(select(Chunk).where(Chunk.project_id == project_id)).all():
-        session.delete(chunk)
+    json_path = project.json_path
+    session.delete(project)
+    session.commit()
 
-    if remove_files and os.path.exists(project.json_path):
-        os.remove(project.json_path)
+    if remove_files and os.path.exists(json_path):
+        os.remove(json_path)
+    return True
 
 
 # ---------- chunks ----------
@@ -146,6 +152,19 @@ def read_object(obj_name: str, session: SessionDep, limit: int = 100):
     
     data = session.exec(
         select(model_class).limit(limit)
+    ).all()
+    return data
+
+def read_user_object(obj_name: str, session: SessionDep, user_id: int):
+    """
+    Read multiple records with rate limit
+    """
+    model_class = obj_map.get(obj_name.lower())
+    if not model_class:
+        return None
+    
+    data = session.exec(
+        select(model_class).where(model_class.user_id == user_id)
     ).all()
     return data
 
@@ -220,6 +239,33 @@ def get_single_data(obj_id: int, obj_name: str, session: SessionDep):
     ).first()
     return data
 
+def get_user_single_data(obj_id: int, obj_name: str, session: SessionDep, user_id: int):
+    """
+    Get a single record that belongs to the user
+    """
+    model_class = obj_map.get(obj_name.lower())
+    if not model_class:
+        return None
+
+    statement = select(model_class).where(
+        model_class.id == obj_id,
+        model_class.user_id == user_id,
+    )
+    return session.exec(statement).first()
+
+
+def delete_user_data(obj_name: str, obj_id: int, session: SessionDep, user_id: int):
+    """
+    Delete a record only if it belongs to the user
+    """
+    existing = get_user_single_data(obj_id, obj_name, session, user_id)
+    if not existing:
+        return False
+
+    session.delete(existing)
+    session.commit()
+    return True
+
 # ---------- user-scoped (settings / billing / activity) ----------
 def get_user_settings(session: Session, user_id: int):
     return session.exec(
@@ -265,3 +311,27 @@ def log_activity(session: Session, user_id: int, action: str, status: str = "com
         "activity", {"user_id": user_id, "action": action, "status": status}, session
     )
     return activity
+
+# ---------- chat ----------
+def get_chunk_by_index(session: Session, project_id: int, index: int):
+    return session.exec(
+        select(Chunk).where(Chunk.project_id == project_id, Chunk.index == index)
+    ).first()
+
+
+def list_chat_messages(session: Session, user_id: int, project_id: Optional[int] = None,
+                       chunk_index: Optional[int] = None, limit: int = 50):
+    """The latest messages for one page (or the general chat), oldest first."""
+    rows = session.exec(
+        select(ChatMessage)
+        .where(
+            ChatMessage.user_id == user_id,
+            ChatMessage.project_id == project_id,
+            ChatMessage.chunk_index == chunk_index,
+        )
+        .order_by(ChatMessage.id.desc())
+        .limit(limit)
+    ).all()
+    return list(reversed(rows))
+
+    

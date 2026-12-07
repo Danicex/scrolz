@@ -74,6 +74,7 @@ class User(SQLModel, table=True):
         back_populates="user", sa_relationship_kwargs={"uselist": False}
     )
     activities: List["UserActivity"] = Relationship(back_populates="user")
+    saved: List["Saved"] = Relationship(back_populates="user")
 
 class UserSettings(SQLModel, table=True):
     __tablename__ = "user_settings"
@@ -164,3 +165,26 @@ class Settings(SQLModel, table=True):
     tts_model: str = Field(default="default")
     aspect_ratio: str = Field(default="16:9")  # Changed to str, adjust if you prefer a float or int
     allow_bg_sound: bool = Field(default=True)
+    
+class ChatMessage(SQLModel, table=True):
+    __tablename__ = "chat_messages"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    project_id: Optional[int] = Field(default=None, foreign_key="projects.id", index=True)
+    chunk_index: Optional[int] = None
+    question: str
+    answer: str
+    created_at: datetime = Field(default_factory=now)
+    
+    
+class Saved(SQLModel, table=True):
+    __tablename__ = "saved"
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    project_id: Optional[int] = None
+    chunk_id: Optional[int] = None
+    chunk_index: Optional[int] = None
+    text: str
+
+    user: Optional["User"] = Relationship(back_populates="saved")

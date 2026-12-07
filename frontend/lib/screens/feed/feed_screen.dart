@@ -1,7 +1,7 @@
 // lib/screens/feed/feed_screen.dart
 //
 // Reels-style vertical video feed.
-//  - FeedScreen()                              -> loads videos from GET /feed/content
+//  - FeedScreen()                              -> loads videos from GET /feed/shuffle, 10 at a time
 //  - FeedScreen(items: [...], asPage: true)    -> shows the videos you pass in
 
 import 'package:flutter/material.dart';
@@ -45,7 +45,7 @@ class FeedScreen extends StatefulWidget {
     this.active = true,
   });
 
-  /// Videos to show. null = load them from GET /feed/content.
+  /// Videos to show. null = load them from GET /feed/shuffle.
   final List<FeedItem>? items;
   final int initialIndex;
 
@@ -66,6 +66,7 @@ class _FeedScreenState extends State<FeedScreen> {
   bool _loaded = false;
   String? _error;
   int _current = 0;
+  bool _fetchingMore = false;
 
   @override
   void initState() {
@@ -94,19 +95,21 @@ class _FeedScreenState extends State<FeedScreen> {
     super.dispose();
   }
 
+  Future<ApiResult<List<FeedItem>>> _fetch() => ApiHelper.get<List<FeedItem>>(
+        '/feed/shuffle',
+        showError: false,
+        parser: (json) => extractList(json)
+            .map((e) => FeedItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .where((i) => i.videoUrl.isNotEmpty)
+            .toList(),
+      );
+
   Future<void> _load() async {
     setState(() {
       _loading = true;
       _error = null;
     });
-    final res = await ApiHelper.get<List<FeedItem>>(
-      '/feed/content',
-      showError: false,
-      parser: (json) => extractList(json)
-          .map((e) => FeedItem.fromJson(Map<String, dynamic>.from(e as Map)))
-          .where((i) => i.videoUrl.isNotEmpty)
-          .toList(),
-    );
+    final res = await _fetch();
     if (!mounted) return;
     setState(() {
       _loading = false;
@@ -117,6 +120,14 @@ class _FeedScreenState extends State<FeedScreen> {
         _error = res.error;
       }
     });
+  }
+
+  Future<void> _loadMore() async {
+    if (widget.items != null || _fetchingMore) return;
+    _fetchingMore = true;
+    final res = await _fetch();
+    _fetchingMore = false;
+    if (mounted) setState(() => _items = [..._items, ...?res.data]);
   }
 
   @override
@@ -161,7 +172,10 @@ class _FeedScreenState extends State<FeedScreen> {
       scrollDirection: Axis.vertical,
       allowImplicitScrolling: true, // the next video is prepared before you swipe
       itemCount: _items.length,
-      onPageChanged: (i) => setState(() => _current = i),
+      onPageChanged: (i) {
+        setState(() => _current = i);
+        if (i >= _items.length - 3) _loadMore(); // fetch before they run out
+      },
       itemBuilder: (_, i) => _ReelPage(
         key: ValueKey('${_items[i].videoUrl}#$i'),
         item: _items[i],

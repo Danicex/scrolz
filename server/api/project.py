@@ -31,7 +31,6 @@ def get_owned(session: SessionDep, project_id: int, user_id: int):
 def upload_pdf(
     session: SessionDep,
     user_id: CurrentUser,
-    # user_id: int,
     file: UploadFile = File(...),
 ):
     if not crud.get_user(session, user_id):

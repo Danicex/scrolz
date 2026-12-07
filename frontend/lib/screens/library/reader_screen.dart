@@ -1,6 +1,9 @@
 // lib/screens/reader_screen.dart
 
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/utils/api_helper.dart';
 import '../../models/library_models.dart';
@@ -48,6 +51,8 @@ const List<Color> _bgColors = [
   Color(0xFF000000),
 ];
 
+const _settingsKey = 'reader_text_settings';
+
 class ReaderScreen extends StatefulWidget {
   const ReaderScreen({super.key, required this.project});
 
@@ -83,6 +88,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     super.initState();
     _tabs.addListener(() => setState(() {})); // show/hide the FAB per tab
     _scrollCtrl.addListener(_syncCurrentFromScroll);
+    _loadSettings();
     _load();
   }
 
@@ -92,6 +98,44 @@ class _ReaderScreenState extends State<ReaderScreen>
     _scrollCtrl.dispose();
     _pageCtrl.dispose();
     super.dispose();
+  }
+
+  // -------------------------------------------------------- saved settings
+  Future<void> _loadSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_settingsKey);
+    if (raw == null || !mounted) return;
+
+    final j = jsonDecode(raw) as Map<String, dynamic>;
+    setState(() {
+      _fontName = _fonts.containsKey(j['font']) ? j['font'] as String : _fontName;
+      _fontSize = (j['size'] as num?)?.toDouble() ?? _fontSize;
+      _lineHeight = (j['height'] as num?)?.toDouble() ?? _lineHeight;
+      _textColor = Color(j['textColor'] as int? ?? _textColor.value);
+      _bgColor = Color(j['bgColor'] as int? ?? _bgColor.value);
+    });
+    _setHorizontal(j['horizontal'] as bool? ?? false);
+  }
+
+  // one key, so each save replaces the old settings
+  Future<void> _saveSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _settingsKey,
+      jsonEncode({
+        'font': _fontName,
+        'size': _fontSize,
+        'height': _lineHeight,
+        'textColor': _textColor.value,
+        'bgColor': _bgColor.value,
+        'horizontal': _horizontal,
+      }),
+    );
+  }
+
+  void _change(VoidCallback update) {
+    setState(update);
+    _saveSettings();
   }
 
   // ------------------------------------------------------------------ data
@@ -345,7 +389,7 @@ class _ReaderScreenState extends State<ReaderScreen>
               .map((name) => ChoiceChip(
                     label: Text(name),
                     selected: _fontName == name,
-                    onSelected: (_) => setState(() => _fontName = name),
+                    onSelected: (_) => _change(() => _fontName = name),
                   ))
               .toList(),
         ),
@@ -358,6 +402,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           divisions: 20,
           value: _fontSize,
           onChanged: (v) => setState(() => _fontSize = v),
+          onChangeEnd: (_) => _saveSettings(),
         ),
 
         _label('Line spacing  ·  ${_lineHeight.toStringAsFixed(1)}'),
@@ -367,15 +412,16 @@ class _ReaderScreenState extends State<ReaderScreen>
           divisions: 10,
           value: _lineHeight,
           onChanged: (v) => setState(() => _lineHeight = v),
+          onChangeEnd: (_) => _saveSettings(),
         ),
         const SizedBox(height: 12),
 
         _label('Text color'),
-        _swatches(_textColors, _textColor, (c) => setState(() => _textColor = c)),
+        _swatches(_textColors, _textColor, (c) => _change(() => _textColor = c)),
         const SizedBox(height: 24),
 
         _label('Background color'),
-        _swatches(_bgColors, _bgColor, (c) => setState(() => _bgColor = c)),
+        _swatches(_bgColors, _bgColor, (c) => _change(() => _bgColor = c)),
         const SizedBox(height: 24),
 
         _label('Scroll direction'),
@@ -391,7 +437,10 @@ class _ReaderScreenState extends State<ReaderScreen>
                 label: Text('Horizontal')),
           ],
           selected: {_horizontal},
-          onSelectionChanged: (s) => _setHorizontal(s.first),
+          onSelectionChanged: (s) {
+            _setHorizontal(s.first);
+            _saveSettings();
+          },
         ),
         const SizedBox(height: 24),
       ],
@@ -407,7 +456,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   Widget _preset(String name, Color text, Color bg) {
     return ActionChip(
       label: Text(name),
-      onPressed: () => setState(() {
+      onPressed: () => _change(() {
         _textColor = text;
         _bgColor = bg;
       }),
@@ -567,7 +616,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   // Sends the page the user is on to the backend.
   Future<void> _savePage(Chunk chunk) async {
     await ApiHelper.post(
-      '/project/saved',
+      '/saved/save_content',
       body: {
         'project_id': widget.project.id,
         'chunk_id': chunk.id,

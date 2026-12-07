@@ -1,0 +1,1950 @@
+diff --git a/server/README.md b/server/README.md
+index b2e0e73..6fe19a1 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -13,13 +13,53 @@ celery -A celery_app worker -l info --concurrency=1      # Windows: add --pool=s
+ ```
+ 
+ ## Flow
+-`POST /project/upload_pdf` (form: `user_id`, `file`) returns a `task_id`.
+-Poll `GET /project/task/{task_id}`: `pending -> processing_pdf -> creating_video -> done` (or `failed` with `error`).
+-When it is `done`, `GET /project/{project_id}` has `video_path`.
++`POST /project/upload_pdf` (multipart form: `file`, and optionally `modules`) returns a `task_id`.
++`modules` is a JSON object saying what to create:
++```
++{"tts": true, "video": true, "podcast": false, "quiz": true, "flashcard": false}
++```
++Left out = `tts` + `video` + `quiz` (the old behaviour). At least one must be true. `video` is built on the
++voice-over, so asking for it switches `tts` on too; the reply says so (`modules.auto_enabled`).
++A bad object (typo in a key, nothing selected) is a 422 and nothing is saved.
++
++Poll `GET /project/task/{task_id}`:
++`pending -> processing_pdf -> (the modules) -> migrating -> done | partial | failed`.
++`modules` shows each one (`waiting / queued / running / done / failed / skipped`) and `module_errors` says why.
++`partial` = some modules failed, everything else is saved and usable. `failed` = the pdf could not be read,
++or every module failed.
++
++`POST /project/{project_id}/modules` with the same object adds modules to a project that already exists
++(e.g. the podcast for a project that was uploaded with only the quiz). The pdf is not read again.
++
++`GET /project/{project_id}/content` returns per chunk: `text`, `summarized_text`, `quiz`, `flashcards`, `audio`, `video_url`.
++`GET /project/{project_id}` has `video_path` and `podcast_path`.
+ 
+ Create a user first with `POST /user/?email=you@example.com`.
+ 
++## Code layout
++```
++modules/
++  registry.py   the module list, what needs what (video needs tts), the `modules` request object
++  pipeline.py   starts modules when their dependencies are done; queues `storage` once, after the last one
++  base.py       what every module task shares (progress, "a failure is recorded, never stops the others")
++  ingest/       pdf -> chunks -> summary                      (always)
++  tts/          voice-over per chunk (Kokoro)  -> chunk.audio
++  quiz/         questions per chunk            -> chunk.quiz
++  flashcard/    cards per chunk                -> chunk.flashcards
++  podcast/      two hosts, one file            -> project.podcast_path
++  video/        video per chunk (engine is create_video/)  -> chunk.video_url
++  storage/      upload to R2, clean up local files, final status (always, last)
++```
++Each module folder has `service.py` (the work) and `tasks.py` (the Celery task, a few lines).
++To add a module: a field in `ModulesRequest`, a line in `SPECS`, a new folder, and its `tasks.py` in `celery_app.py`'s `include`.
++
+ ## Notes
+ - The database tables are created on startup, but existing tables are NOT changed. If you ran an older
+   version, drop the `projects` and `chunks` tables (or use Alembic) so the new columns are added.
++  To keep your data, add the two new columns instead:
++  ```sql
++  ALTER TABLE projects ADD COLUMN IF NOT EXISTS podcast_path VARCHAR;
++  ALTER TABLE chunks   ADD COLUMN IF NOT EXISTS flashcards JSON;
++  ```
++- The podcast uses a second Kokoro voice (`am_michael`, set in `modules/podcast/service.py`); it must exist in `models/voices-v1.0.bin`.
+ - Pexels asks for a visible credit ("Photos provided by Pexels") wherever the media is shown. Free limit: 200 requests/hour.
+diff --git a/server/api/project.py b/server/api/project.py
+index 33d437f..4fdd24a 100644
+--- a/server/api/project.py
++++ b/server/api/project.py
+@@ -4,14 +4,15 @@ import shutil
+ import uuid
+ from pathlib import Path
+ 
+-from fastapi import APIRouter, File, HTTPException, UploadFile
+-from pydantic import BaseModel
++from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+ 
+ import crud
+ from authentication.auth import CurrentUser
++from celery_app import celery_app
+ from config import PROCESS_PDF_DIR
+ from database import SessionDep
+-from task.task import run_process_pdf, run_video_pipeline
++from modules.pipeline import start_modules
++from modules.registry import ModulesRequest, make_plan, parse_modules
+ from task.task_status import get_task, init_task
+ 
+ 
+@@ -33,7 +34,12 @@ def upload_pdf(
+     user_id: CurrentUser,
+     # user_id: int,
+     file: UploadFile = File(...),
++    modules: str | None = Form(None),
+ ):
++    """multipart form: `file`, and optionally `modules` = a JSON object saying what to create, e.g.
++        {"tts": true, "video": true, "podcast": false, "quiz": true, "flashcard": false}
++    Left out = tts + video + quiz (what the app got before modules existed).
++    video needs tts, so asking for video switches tts on too ("auto_enabled" in the reply)."""
+     if not crud.get_user(session, user_id):
+         raise HTTPException(404, "User not found")
+ 
+@@ -41,6 +47,11 @@ def upload_pdf(
+     if not original_name.lower().endswith(".pdf"):
+         raise HTTPException(400, "Only .pdf files are accepted")
+ 
++    try:  # checked before the file is saved, so a bad request leaves nothing behind
++        plan = make_plan(parse_modules(modules))
++    except ValueError as e:
++        raise HTTPException(422, str(e))
++
+     # unique name, so two uploads with the same file name never overwrite each other
+     os.makedirs(PROCESS_PDF_DIR, exist_ok=True)
+     pdf_path = os.path.join(PROCESS_PDF_DIR, f"{uuid.uuid4().hex}_{original_name}")
+@@ -49,18 +60,22 @@ def upload_pdf(
+ 
+     # 1) write the status record, 2) only then queue the job with the same id
+     task_id = uuid.uuid4().hex
+-    init_task(task_id, task_type="process_pdf", project_name=original_name, user_id=user_id)
+-    
+-    run_process_pdf.apply_async(args=[pdf_path, original_name, user_id, task_id], task_id=task_id)
++    init_task(task_id, task_type="process_pdf", project_name=original_name, user_id=user_id, plan=plan.to_dict())
++
++    # by name, so the API process never imports whisper / moviepy / kokoro
++    celery_app.send_task("modules.ingest.run", args=[pdf_path, original_name, user_id, task_id], task_id=task_id)
+ 
+-    return {"task_id": task_id, "status": "pending"}
++    return {"task_id": task_id, "status": "pending", "modules": plan.summary()}
+ 
+ 
+ @router.get("/task/{task_id}")
+ def task_status(task_id: str, debug: bool = False):
+-    """Where the job is. status: pending -> processing_pdf -> creating_video -> done (or failed).
++    """Where the job is. status: pending -> processing_pdf -> (the modules) -> migrating -> done | partial | failed.
+ 
+     percent    0-100
++    modules    state of each requested module: waiting, queued, running, done, failed, skipped
++    module_errors  why a module failed or was skipped
++    partial    some modules failed, the rest are saved and usable
+     current    what it is doing right now (stage, step, chunk i of n)
+     events     every step so far, with time
+     failed_at  the step it was on when it broke (only if failed), plus `error`
+@@ -96,6 +111,7 @@ def get_project_content(session: SessionDep, project_id: int,
+             "text": c.text,
+             "summarized_text": c.summarized_text,
+             "quiz": c.quiz,
++            "flashcards": c.flashcards or [],
+             "audio": r2_url(c.audio),
+             "video_url": r2_url(c.video_url),
+             "project_name": c.project_name,
+@@ -117,29 +133,27 @@ def delete_project(session: SessionDep, project_id: int, user_id: CurrentUser):
+     return {"deleted": project_id}
+ 
+ 
+-class VideoTaskPayload(BaseModel):
+-    task_id: str
+-    original_name: str
+-    json_path: str
+-    project_id: int
+-    job_id: str
+-    user_id: int
++@router.post("/{project_id}/modules")
++def run_modules(project_id: int, body: ModulesRequest, session: SessionDep, user_id: CurrentUser):
++    """Create more things for a project that already exists (e.g. it was uploaded with only the quiz,
++    and now the user wants the podcast). Same object as the upload: {"podcast": true, ...}.
++    The pdf is not read again: everything is made from the saved text."""
++    project = get_owned(session, project_id, user_id)
++    chunks = crud.get_project_chunks(session, project_id)
++    if not chunks:
++        raise HTTPException(409, "This project has no content yet")
+ 
++    # the video is built on the voice-over: reuse it if the audio files are still on this server
++    already = {"tts"} if all(c.audio and os.path.isfile(c.audio) for c in chunks) else set()
++    try:
++        plan = make_plan(body, already_done=already, has_ingest=False)
++    except ValueError as e:
++        raise HTTPException(422, str(e))
+ 
+-@router.post("/complete_video_task")
+-def complete_video_task(param: VideoTaskPayload):
++    task_id = uuid.uuid4().hex
+     init_task(
+-        param.task_id,
+-        task_type="processing video",
+-        project_name=param.original_name,
+-        user_id=param.user_id,
++        task_id, task_type="run_modules", project_name=project.title, user_id=user_id,
++        plan=plan.to_dict(), project_id=project_id,
+     )
+-    run_video_pipeline.apply_async(
+-        args=[param.json_path, param.project_id, param.job_id],
+-        task_id=param.task_id,
+-    )
+-    return {
+-        "status": "started",
+-        "task_id": param.task_id,
+-        "project_id": param.project_id,
+-    }
++    start_modules(task_id, project_id)
++    return {"task_id": task_id, "status": "pending", "project_id": project_id, "modules": plan.summary()}
+diff --git a/server/celery_app.py b/server/celery_app.py
+index 03bcc40..33b37d9 100644
+--- a/server/celery_app.py
++++ b/server/celery_app.py
+@@ -7,7 +7,15 @@ celery_app = Celery(
+     "scrolz",
+     broker=REDIS_URL,
+     backend=REDIS_URL,
+-    include=["task.task"],  # without this the worker doesn't know the tasks
++    include=[  # without this the worker doesn't know the tasks (one tasks.py per module)
++        "modules.ingest.tasks",
++        "modules.quiz.tasks",
++        "modules.flashcard.tasks",
++        "modules.tts.tasks",
++        "modules.podcast.tasks",
++        "modules.video.tasks",
++        "modules.storage.tasks",
++    ],
+ )
+ 
+ celery_app.conf.update(
+diff --git a/server/create_video/compile_video.py b/server/create_video/compile_video.py
+index 10bcdf9..408d60b 100644
+--- a/server/create_video/compile_video.py
++++ b/server/create_video/compile_video.py
+@@ -366,13 +366,18 @@ def build_chunk(key, chunk, project_name, playlist, tmp, progress=no_progress, i
+ 
+ 
+ # ---------- everything ----------
+-def compile_video(json_path, project_id:int, progress=None):
++def compile_video(json_path, project_id:int, progress=None, chunks=None):
++    """chunks: {"chunk_1": {"text", "audio", "project_name"}, ...}. When given (the video module reads them
++    from the database) the json file is not read; json_path is then only used for the project name."""
+     progress = progress or no_progress
+     project_name = os.path.splitext(os.path.basename(json_path))[0]
+     progress(STAGE, "loading", msg=json_path, fraction=0.0)
+ 
+-    with open(json_path, encoding="utf-8") as f:
+-        data = json.load(f)
++    if chunks is not None:
++        data = chunks
++    else:
++        with open(json_path, encoding="utf-8") as f:
++            data = json.load(f)
+     if not data:
+         raise ValueError("The json has no chunks, nothing to make a video from.")
+ 
+diff --git a/server/crud.py b/server/crud.py
+index d319691..b3e1906 100644
+--- a/server/crud.py
++++ b/server/crud.py
+@@ -96,11 +96,16 @@ def delete_project(session: Session, project_id: int, remove_files: bool = True)
+         return False
+ 
+     # chunks point at the project, so they must go first
++    json_path = project.json_path  # read before the row is deleted
+     for chunk in session.exec(select(Chunk).where(Chunk.project_id == project_id)).all():
+         session.delete(chunk)
++    session.flush()  # chunks first, then the project row
++    session.delete(project)
++    session.commit()
+ 
+-    if remove_files and os.path.exists(project.json_path):
+-        os.remove(project.json_path)
++    if remove_files and os.path.exists(json_path):
++        os.remove(json_path)
++    return True
+ 
+ 
+ # ---------- chunks ----------
+@@ -134,7 +139,33 @@ def insert_chunks(session: Session, project_id: int, chunks: dict) -> int:
+     return count
+ 
+ def get_project_chunks(session, project_id):
+-    return session.exec(select(Chunk).where(Chunk.project_id == project_id)).all()
++    return session.exec(select(Chunk).where(Chunk.project_id == project_id).order_by(Chunk.index)).all()
++
++
++def update_chunk(session: Session, chunk_id: int, **fields):
++    """Set columns on one chunk and commit, e.g. update_chunk(session, c.id, audio=path).
++    Each module commits per chunk, so a failure half way keeps the chunks that were finished."""
++    chunk = session.get(Chunk, chunk_id)
++    if not chunk:
++        return None
++    for name, value in fields.items():
++        setattr(chunk, name, value)
++    session.add(chunk)
++    session.commit()
++    session.refresh(chunk)
++    return chunk
++
++
++def set_podcast_path(session: Session, project_id: int, podcast_path: str):
++    project = session.get(Project, project_id)
++    if not project:
++        return None
++    project.podcast_path = podcast_path
++    project.updated_at = now()
++    session.add(project)
++    session.commit()
++    session.refresh(project)
++    return project
+ 
+ def read_object(obj_name: str, session: SessionDep, limit: int = 100):
+     """
+diff --git a/server/model.py b/server/model.py
+index 8e701cf..149f1fb 100644
+--- a/server/model.py
++++ b/server/model.py
+@@ -132,7 +132,8 @@ class Project(SQLModel, table=True):
+     json_path: str
+     user_id: int = Field(foreign_key="users.id", index=True)
+     cover: Optional[str] = None
+-    video_path: Optional[str] = None 
++    video_path: Optional[str] = None
++    podcast_path: Optional[str] = None  # one audio file for the whole project (podcast module)
+     created_at: datetime = Field(default_factory=now)
+     updated_at: datetime = Field(default_factory=now)
+ 
+@@ -151,7 +152,8 @@ class Chunk(SQLModel, table=True):
+     summarized_text: Optional[str] = None
+     audio: Optional[str] = None  
+     quiz: List[dict] = Field(default_factory=list, sa_column=Column(JSON))
+-    project_name: Optional[str] = None  
++    flashcards: List[dict] = Field(default_factory=list, sa_column=Column(JSON))  # [{"front", "back"}]
++    project_name: Optional[str] = None
+     video_url: Optional[str] = None
+     project: Optional[Project] = Relationship(back_populates="chunks")
+     
+diff --git a/server/utils/create_podcast.py b/server/modules/__init__.py
+similarity index 100%
+rename from server/utils/create_podcast.py
+rename to server/modules/__init__.py
+diff --git a/server/modules/base.py b/server/modules/base.py
+new file mode 100644
+index 0000000..c11d29c
+--- /dev/null
++++ b/server/modules/base.py
+@@ -0,0 +1,44 @@
++"""What every module task shares: progress reporting and the run/fail/advance wrapper."""
++import logging
++import traceback
++
++from modules.pipeline import advance
++from task.task_status import log_step, set_module
++
++log = logging.getLogger(__name__)
++
++
++def make_progress(job_id):
++    """The function the services call to report what they are doing:
++        progress("tts", "audio", chunk=2, total=5, msg="chunk_2", fraction=0.4)"""
++
++    def progress(stage, step, **kwargs):
++        try:
++            log_step(job_id, stage, step, **kwargs)
++        except Exception:  # a Redis hiccup must never kill the real job
++            log.exception("could not write progress")
++
++    return progress
++
++
++def run_module(name: str, job_id: str, project_id: int, work) -> dict:
++    """Run one module.  work(progress) does the job and raises if it can't.
++
++    A module that fails is recorded and the rest of the job carries on, so this never raises.
++    Afterwards advance() starts whatever was waiting on this module (and finishes the job if it was the last)."""
++    set_module(job_id, name, "running")
++    try:
++        work(make_progress(job_id))
++    except Exception as e:
++        log.exception("[job %s] module %s failed", job_id[:8], name)
++        error = f"{type(e).__name__}: {e}"
++        set_module(job_id, name, "failed", error=error)
++        # the traceback is kept in the event history so watch_job.py can show it
++        make_progress(job_id)(name, "failed", msg=error + "\n" + traceback.format_exc()[-1500:], fraction=1.0)
++        ok = False
++    else:
++        set_module(job_id, name, "done")
++        ok = True
++
++    advance(job_id, project_id)
++    return {"module": name, "ok": ok}
+diff --git a/server/modules/flashcard/__init__.py b/server/modules/flashcard/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/server/modules/flashcard/service.py b/server/modules/flashcard/service.py
+new file mode 100644
+index 0000000..517c4ee
+--- /dev/null
++++ b/server/modules/flashcard/service.py
+@@ -0,0 +1,47 @@
++"""flashcard module: study cards per chunk -> chunk.flashcards  [{"front": "...", "back": "..."}]"""
++from sqlmodel import Session
++
++import crud
++from database import engine
++from utils.progress import no_progress
++from utils.use_llm import ask_llm_json
++
++STAGE = "flashcard"
++
++
++def convert_to_flashcards(text):
++    """List of {"front", "back"}: a short question or term on the front, a short answer on the back."""
++    cards = ask_llm_json(
++        "Write 5 study flashcards based on the text below. "
++        "front = a short question or a term, back = the answer in one or two sentences. "
++        "Reply with ONLY a JSON array, no other text, like this:\n"
++        '[{"front": "...", "back": "..."}]\n\n'
++        "Text:\n" + text
++    )
++    if not isinstance(cards, list):
++        return []
++    return [
++        {"front": c["front"].strip(), "back": c["back"].strip()}
++        for c in cards
++        if isinstance(c, dict) and isinstance(c.get("front"), str) and isinstance(c.get("back"), str)
++        and c["front"].strip() and c["back"].strip()
++    ]
++
++
++def run_flashcard(project_id: int, progress=None) -> int:
++    progress = progress or no_progress
++
++    with Session(engine) as session:
++        chunks = [(c.id, c.key, c.text) for c in crud.get_project_chunks(session, project_id)]
++    if not chunks:
++        raise ValueError(f"project {project_id} has no chunks")
++
++    total = len(chunks)
++    for i, (chunk_id, key, text) in enumerate(chunks, start=1):
++        progress(STAGE, "cards", chunk=i, total=total, msg=key, fraction=(i - 1) / total)
++        cards = convert_to_flashcards(text)
++        with Session(engine) as session:
++            crud.update_chunk(session, chunk_id, flashcards=cards)
++
++    progress(STAGE, "finished", msg=f"{total} chunks", fraction=1.0)
++    return total
+diff --git a/server/modules/flashcard/tasks.py b/server/modules/flashcard/tasks.py
+new file mode 100644
+index 0000000..7f2e68c
+--- /dev/null
++++ b/server/modules/flashcard/tasks.py
+@@ -0,0 +1,8 @@
++from celery_app import celery_app
++from modules.base import run_module
++from modules.flashcard.service import run_flashcard
++
++
++@celery_app.task(bind=True, name="modules.flashcard.run")
++def run(self, job_id: str, project_id: int):
++    return run_module("flashcard", job_id, project_id, lambda progress: run_flashcard(project_id, progress))
+diff --git a/server/modules/ingest/__init__.py b/server/modules/ingest/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/server/utils/process_pdf.py b/server/modules/ingest/service.py
+similarity index 78%
+rename from server/utils/process_pdf.py
+rename to server/modules/ingest/service.py
+index ba1aaec..b283c3c 100644
+--- a/server/utils/process_pdf.py
++++ b/server/modules/ingest/service.py
+@@ -1,3 +1,8 @@
++"""Stage 0, always runs: pdf -> cover, title, text, images -> chunks -> summary -> database.
++
++The optional things (tts, quiz, flashcard, podcast, video) are NOT done here any more:
++they are separate modules under modules/, started after this one finishes.
++"""
+ import json
+ import os
+ import re
+@@ -9,9 +14,8 @@ from sqlmodel import Session
+ import crud
+ from config import IMAGES_DIR, JSON_DIR
+ from database import engine
+-from server.create_audo.convert_tts import convert_to_speech
+ from utils.progress import no_progress
+-from utils.use_llm import convert_to_quiz, summarize_text
++from utils.use_llm import summarize_text
+ 
+ MIN_IMAGE_SIZE = 200  # skip tiny embedded images (logos, icons)
+ STAGE = "processing_pdf"
+@@ -23,16 +27,16 @@ def make_name(title):
+     return f"{safe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+ 
+ 
+-def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
+-    """Extract cover, title, text, images -> chunk -> summary/quiz/audio -> database.
++def process_pdf(pdf_path, filename, user_id: int, progress=None):
++    """Extract cover, title, text, images -> chunk -> summary -> database.
+     Returns a dict (title, cover, images, json_path, project_id).
+ 
+     Order of events:
+       1. read the pdf (cover + images saved in images/)
+       2. json file created      (json/<name>.json, only "text" per chunk)
+       3. project row created    (database, no chunks yet)
+-      4. every chunk gets summary, quiz, audio  (the json is re-saved after each chunk)
+-      5. chunk rows inserted    (database, all at once)
++      4. every chunk gets a summary  (the json is re-saved after each chunk)
++      5. chunk rows inserted    (database, all at once; the modules fill in their own columns later)
+     """
+     progress = progress or no_progress
+     progress(STAGE, "reading_pdf", msg=filename, fraction=0.0)
+@@ -48,7 +52,7 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
+         # cover image = first page rendered as png
+         cover_path = os.path.join(IMAGES_DIR, f"{name}_cover.png")
+         doc[0].get_pixmap(dpi=100).save(cover_path)
+-        
++
+         # text + embedded images
+         text, image_paths = "", []
+         for page_num, page in enumerate(doc, start=1):
+@@ -69,7 +73,7 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
+     if not text.strip():
+         raise ValueError("No text found in this PDF. Scanned PDFs need OCR first.")
+ 
+-    progress(STAGE, "pdf_read", msg=f"{len(text.split())} words, {len(image_paths)} images", fraction=0.03)
++    progress(STAGE, "pdf_read", msg=f"{len(text.split())} words, {len(image_paths)} images", fraction=0.1)
+ 
+     json_path = convert_to_chunk(text, name)
+ 
+@@ -77,13 +81,13 @@ def process_pdf(pdf_path, filename, user_id: int, task_id: int, progress=None):
+         project = crud.create_project(session, title, json_path, user_id, cover_path)
+         project_id = project.id
+ 
+-    progress(STAGE, "project_created", msg=f"project_id={project_id}, json={json_path}", fraction=0.05)
++    progress(STAGE, "project_created", msg=f"project_id={project_id}, json={json_path}", fraction=0.15)
+ 
+     try:
+         loop_through_chunk(json_path, name, project_id, progress)
+     except Exception:
+         # don't leave a project with no content in the user's library.
+-        # The json and audio files stay on disk, so you can see how far it got.
++        # The json stays on disk, so you can see how far it got.
+         with Session(engine) as session:
+             crud.delete_project(session, project_id, remove_files=False)
+         raise
+@@ -115,7 +119,7 @@ def save_json(json_path, data):
+ 
+ 
+ def loop_through_chunk(json_path: str, name: str, project_id: int, progress=None) -> int:
+-    """Add summary/quiz/audio to every chunk, then insert the chunks into the database.
++    """Add a summary to every chunk, then insert the chunks into the database.
+     The json is saved after every chunk. Returns the number of chunks inserted."""
+     progress = progress or no_progress
+ 
+@@ -123,18 +127,9 @@ def loop_through_chunk(json_path: str, name: str, project_id: int, progress=None
+         chunks = json.load(f)
+     total = len(chunks)
+ 
+-    def step(i, k, key, label):  # k = 0, 1, 2 (summary, quiz, audio)
+-        progress(STAGE, label, chunk=i, total=total, msg=key, fraction=0.05 + 0.9 * ((i - 1) * 3 + k) / (3 * total))
+-
+     for i, (key, chunk) in enumerate(chunks.items(), start=1):
+-        text = chunk["text"]
+-
+-        step(i, 0, key, "summary")
+-        chunk["summarized_text"] = summarize_text(text)
+-        step(i, 1, key, "quiz")
+-        chunk["quiz"] = convert_to_quiz(text)
+-        step(i, 2, key, "audio")
+-        chunk["audio"] = convert_to_speech(text, key, name)
++        progress(STAGE, "summary", chunk=i, total=total, msg=key, fraction=0.15 + 0.8 * (i - 1) / total)
++        chunk["summarized_text"] = summarize_text(chunk["text"])
+         chunk["project_name"] = name
+         save_json(json_path, chunks)
+ 
+diff --git a/server/modules/ingest/tasks.py b/server/modules/ingest/tasks.py
+new file mode 100644
+index 0000000..d3fb304
+--- /dev/null
++++ b/server/modules/ingest/tasks.py
+@@ -0,0 +1,32 @@
++import logging
++import traceback
++
++from celery_app import celery_app
++from modules.base import make_progress
++from modules.ingest.service import process_pdf
++from modules.pipeline import start_modules
++from task.task_status import fail_task, update_task
++
++log = logging.getLogger(__name__)
++
++
++@celery_app.task(bind=True, name="modules.ingest.run")
++def run_ingest(self, pdf_path: str, filename: str, user_id: int, job_id: str):
++    """Always the first task. When it is done the planned modules are started."""
++    update_task(job_id, status="processing_pdf")
++
++    try:
++        result = process_pdf(pdf_path, filename, user_id, progress=make_progress(job_id))
++    except Exception as e:
++        log.exception("[job %s] ingest failed", job_id[:8])
++        fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
++        raise
++
++    update_task(
++        job_id,
++        json_path=result["json_path"],
++        project_id=result["project_id"],
++        project_name=result["title"],
++    )
++    start_modules(job_id, result["project_id"])
++    return {"project_id": result["project_id"], "json_path": result["json_path"]}
+diff --git a/server/modules/pipeline.py b/server/modules/pipeline.py
+new file mode 100644
+index 0000000..f622614
+--- /dev/null
++++ b/server/modules/pipeline.py
+@@ -0,0 +1,85 @@
++"""Decides which module tasks start, and when the job is finished.
++
++How a job runs:
++
++    ingest  (always)  pdf -> chunks -> summary, saved to the database
++       |
++       +-- quiz        } these have no dependencies, so they are all queued at once
++       +-- flashcard   }
++       +-- podcast     }
++       +-- tts  --> video   (video waits for tts)
++       |
++    storage (always, last)  upload files to R2, clean up, set the final status
++
++Every module task ends by calling advance(). advance() looks at the record in Redis, starts whatever
++became ready, and queues `storage` exactly once when every planned module is done / failed / skipped.
++A failed module never stops the others: the job ends as "partial".
++"""
++import logging
++
++from celery_app import celery_app
++from modules.registry import SPECS
++from task.task_status import TERMINAL_MODULE_STATES, mutate_task, set_module
++
++log = logging.getLogger(__name__)
++
++STORAGE_TASK = "modules.storage.run"
++
++
++def _send(task_name: str, args: list):
++    """One place that talks to the broker. Sends by name, so the API process doesn't import the heavy modules."""
++    celery_app.send_task(task_name, args=args)
++
++
++def start_modules(job_id: str, project_id: int):
++    """Begin the modules planned for this job (the plan is in the Redis record)."""
++    advance(job_id, project_id)
++
++
++def advance(job_id: str, project_id: int):
++    to_start, finalize = [], False
++
++    def decide(data):
++        nonlocal finalize
++        modules = data.get("modules", {})
++        errors = data.setdefault("module_errors", {})
++
++        changed = True
++        while changed:  # a skipped module can make another one skip
++            changed = False
++            for name in data["plan"]["run"]:
++                if modules.get(name) != "waiting":
++                    continue
++                needs = SPECS[name].requires
++                states = {n: modules.get(n, "done") for n in needs}  # not in the plan = already available
++                blocked = [n for n, s in states.items() if s in ("failed", "skipped")]
++                if blocked:
++                    modules[name] = "skipped"
++                    errors[name] = f"needs {', '.join(blocked)}, which did not finish"
++                    data.setdefault("module_progress", {})[name] = 1.0
++                    changed = True
++                elif all(s == "done" for s in states.values()):
++                    modules[name] = "queued"
++                    to_start.append(name)
++                    changed = True
++
++        every_module_finished = all(modules[n] in TERMINAL_MODULE_STATES for n in data["plan"]["run"])
++        if every_module_finished and not data.get("storage_queued"):
++            data["storage_queued"] = True
++            finalize = True
++
++    mutate_task(job_id, decide)  # decided under the lock, sent after it: two modules finishing together can't both queue storage
++
++    for name in to_start:
++        try:
++            _send(SPECS[name].task, [job_id, project_id])
++            log.info("[job %s] queued %s", job_id[:8], name)
++        except Exception as e:
++            log.exception("[job %s] could not queue %s", job_id[:8], name)
++            set_module(job_id, name, "failed", error=f"could not be queued: {type(e).__name__}: {e}")
++            advance(job_id, project_id)  # something may be waiting on it, or it may have been the last one
++            return
++
++    if finalize:
++        _send(STORAGE_TASK, [job_id, project_id])
++        log.info("[job %s] queued storage", job_id[:8])
+diff --git a/server/modules/podcast/__init__.py b/server/modules/podcast/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/server/modules/podcast/service.py b/server/modules/podcast/service.py
+new file mode 100644
+index 0000000..4b9db93
+--- /dev/null
++++ b/server/modules/podcast/service.py
+@@ -0,0 +1,91 @@
++"""podcast module: one audio file for the whole project, two hosts talking about it.
++
++  1. for every chunk the LLM writes a short conversation   [{"speaker": "A" | "B", "text": "..."}]
++  2. every line is spoken with its host's voice
++  3. all lines are joined into audio/<project_name>/podcast.wav  (path saved on the project)
++"""
++import os
++
++import numpy as np
++from sqlmodel import Session
++
++import crud
++from config import AUDIO_DIR
++from database import engine
++from modules.tts.engine import synthesize
++from utils.progress import no_progress
++from utils.use_llm import ask_llm_json
++
++STAGE = "podcast"
++HOST_VOICES = {"A": "af_heart", "B": "am_michael"}  # must exist in models/voices-v1.0.bin
++LINE_PAUSE_SECONDS = 0.35
++
++
++def write_script(text, is_first, is_last):
++    """List of {"speaker": "A" | "B", "text": "..."} for one chunk."""
++    extra = ""
++    if is_first:
++        extra += "Start with a short, friendly welcome to the show. "
++    if is_last:
++        extra += "End with a short wrap-up and goodbye. "
++    lines = ask_llm_json(
++        "Write a lively podcast conversation between two hosts, A and B, about the text below. "
++        "6 to 10 short lines, plain spoken English (no stage directions, no emojis, no markdown). "
++        "They explain the ideas to a curious listener and react to each other. " + extra +
++        "Reply with ONLY a JSON array, no other text, like this:\n"
++        '[{"speaker": "A", "text": "..."}, {"speaker": "B", "text": "..."}]\n\n'
++        "Text:\n" + text
++    )
++    if not isinstance(lines, list):
++        return []
++    return [
++        {"speaker": l["speaker"], "text": l["text"].strip()}
++        for l in lines
++        if isinstance(l, dict) and l.get("speaker") in HOST_VOICES
++        and isinstance(l.get("text"), str) and l["text"].strip()
++    ]
++
++
++def run_podcast(project_id: int, progress=None) -> str:
++    import soundfile as sf
++
++    progress = progress or no_progress
++
++    with Session(engine) as session:
++        chunks = [(c.key, c.text, c.project_name) for c in crud.get_project_chunks(session, project_id)]
++    if not chunks:
++        raise ValueError(f"project {project_id} has no chunks")
++    project_name = next((p for _, _, p in chunks if p), None)
++    if not project_name:
++        raise ValueError(f"project {project_id} has no project_name on its chunks")
++
++    total = len(chunks)
++
++    # step 1: the script (the slow LLM part: the first half of this module's progress)
++    script = []
++    for i, (key, text, _) in enumerate(chunks, start=1):
++        progress(STAGE, "script", chunk=i, total=total, msg=key, fraction=0.5 * (i - 1) / total)
++        script += write_script(text, is_first=(i == 1), is_last=(i == total))
++    if not script:
++        raise ValueError("the LLM did not write any podcast lines")
++
++    # step 2: speak every line
++    parts, rate = [], 24000
++    for n, line in enumerate(script, start=1):
++        progress(STAGE, "voices", msg=f"line {n}/{len(script)}", fraction=0.5 + 0.5 * (n - 1) / len(script), record=(n % 10 == 1))
++        samples, rate = synthesize(line["text"], voice=HOST_VOICES[line["speaker"]])
++        if samples.size:
++            parts += [samples, np.zeros(int(rate * LINE_PAUSE_SECONDS), dtype=np.float32)]
++    if not parts:
++        raise ValueError("no podcast audio was generated")
++
++    out_dir = os.path.join(AUDIO_DIR, project_name)
++    os.makedirs(out_dir, exist_ok=True)
++    out_path = os.path.join(out_dir, "podcast.wav")
++    sf.write(out_path, np.concatenate(parts), rate)
++
++    with Session(engine) as session:
++        crud.set_podcast_path(session, project_id, out_path)
++
++    progress(STAGE, "finished", msg=f"{len(script)} lines -> {out_path}", fraction=1.0)
++    return out_path
+diff --git a/server/modules/podcast/tasks.py b/server/modules/podcast/tasks.py
+new file mode 100644
+index 0000000..925f13a
+--- /dev/null
++++ b/server/modules/podcast/tasks.py
+@@ -0,0 +1,8 @@
++from celery_app import celery_app
++from modules.base import run_module
++from modules.podcast.service import run_podcast
++
++
++@celery_app.task(bind=True, name="modules.podcast.run")
++def run(self, job_id: str, project_id: int):
++    return run_module("podcast", job_id, project_id, lambda progress: run_podcast(project_id, progress))
+diff --git a/server/modules/quiz/__init__.py b/server/modules/quiz/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/server/modules/quiz/service.py b/server/modules/quiz/service.py
+new file mode 100644
+index 0000000..b56a798
+--- /dev/null
++++ b/server/modules/quiz/service.py
+@@ -0,0 +1,41 @@
++"""quiz module: 3 multiple-choice questions per chunk -> chunk.quiz"""
++from sqlmodel import Session
++
++import crud
++from database import engine
++from utils.progress import no_progress
++from utils.use_llm import ask_llm_json
++
++STAGE = "quiz"
++
++
++def convert_to_quiz(text):
++    """List of {"question", "options", "answer"}."""
++    quiz = ask_llm_json(
++        "Write 3 multiple-choice questions based on the text below. "
++        "Reply with ONLY a JSON array, no other text, like this:\n"
++        '[{"question": "...", "options": ["A text", "B text", "C text", "D text"], "answer": "A"}]\n\n'
++        "Text:\n" + text
++    )
++    if not isinstance(quiz, list):
++        return []
++    return [q for q in quiz if isinstance(q, dict) and "question" in q]
++
++
++def run_quiz(project_id: int, progress=None) -> int:
++    progress = progress or no_progress
++
++    with Session(engine) as session:
++        chunks = [(c.id, c.key, c.text) for c in crud.get_project_chunks(session, project_id)]
++    if not chunks:
++        raise ValueError(f"project {project_id} has no chunks")
++
++    total = len(chunks)
++    for i, (chunk_id, key, text) in enumerate(chunks, start=1):
++        progress(STAGE, "questions", chunk=i, total=total, msg=key, fraction=(i - 1) / total)
++        quiz = convert_to_quiz(text)
++        with Session(engine) as session:
++            crud.update_chunk(session, chunk_id, quiz=quiz)
++
++    progress(STAGE, "finished", msg=f"{total} chunks", fraction=1.0)
++    return total
+diff --git a/server/modules/quiz/tasks.py b/server/modules/quiz/tasks.py
+new file mode 100644
+index 0000000..874e5a7
+--- /dev/null
++++ b/server/modules/quiz/tasks.py
+@@ -0,0 +1,8 @@
++from celery_app import celery_app
++from modules.base import run_module
++from modules.quiz.service import run_quiz
++
++
++@celery_app.task(bind=True, name="modules.quiz.run")
++def run(self, job_id: str, project_id: int):
++    return run_module("quiz", job_id, project_id, lambda progress: run_quiz(project_id, progress))
+diff --git a/server/modules/registry.py b/server/modules/registry.py
+new file mode 100644
+index 0000000..b26d147
+--- /dev/null
++++ b/server/modules/registry.py
+@@ -0,0 +1,107 @@
++"""The list of optional modules, what each one needs, and how an upload request becomes a plan.
++
++Adding a module later = add a field to ModulesRequest, a line in SPECS, a folder under modules/
++with a tasks.py (see modules/quiz for the smallest example), and list it in celery_app.py.
++"""
++from dataclasses import dataclass, field
++from typing import Dict, List, Optional, Set, Tuple
++
++from pydantic import BaseModel, ConfigDict, ValidationError
++
++INGEST_WEIGHT = 10   # share of the progress bar: pdf -> chunks -> summary
++STORAGE_WEIGHT = 5   # share of the progress bar: upload to R2 + cleanup
++
++
++class ModulesRequest(BaseModel):
++    """The `modules` object the app sends with the upload."""
++
++    model_config = ConfigDict(extra="forbid")  # a typo like "flashcards" is an error, not silently ignored
++
++    tts: bool = False
++    video: bool = False
++    podcast: bool = False
++    quiz: bool = False
++    flashcard: bool = False
++
++
++# what the app got before modules existed: used when the upload has no `modules` field
++LEGACY_DEFAULT = ModulesRequest(tts=True, video=True, quiz=True)
++
++
++@dataclass(frozen=True)
++class ModuleSpec:
++    name: str
++    task: str                       # celery task name, see modules/<name>/tasks.py
++    weight: int                     # share of the progress bar
++    requires: Tuple[str, ...] = ()  # modules that must finish first
++
++
++SPECS: Dict[str, ModuleSpec] = {
++    "quiz": ModuleSpec("quiz", "modules.quiz.run", 10),
++    "flashcard": ModuleSpec("flashcard", "modules.flashcard.run", 10),
++    "tts": ModuleSpec("tts", "modules.tts.run", 25),
++    "podcast": ModuleSpec("podcast", "modules.podcast.run", 20),
++    "video": ModuleSpec("video", "modules.video.run", 60, requires=("tts",)),  # the video is built on the voice-over
++}
++ORDER = ("quiz", "flashcard", "tts", "podcast", "video")  # order they are started in
++
++
++@dataclass
++class Plan:
++    requested: List[str]
++    run: List[str]                                   # requested + whatever they need
++    auto_enabled: List[str] = field(default_factory=list)  # needed by something requested, but not asked for
++    has_ingest: bool = True
++
++    def weights(self) -> Dict[str, int]:
++        w = {"ingest": INGEST_WEIGHT} if self.has_ingest else {}
++        w.update({m: SPECS[m].weight for m in self.run})
++        w["storage"] = STORAGE_WEIGHT
++        return w
++
++    def to_dict(self) -> dict:
++        return {
++            "requested": self.requested,
++            "auto_enabled": self.auto_enabled,
++            "run": self.run,
++            "weights": self.weights(),
++        }
++
++    def summary(self) -> dict:
++        """What the API tells the app."""
++        return {"requested": self.requested, "auto_enabled": self.auto_enabled, "run": self.run}
++
++
++def parse_modules(raw: Optional[str]) -> ModulesRequest:
++    """The upload is multipart, so the object arrives as a JSON string in a form field.
++    No field (or an empty one) = the old behaviour."""
++    if raw is None or not raw.strip():
++        return LEGACY_DEFAULT
++    try:
++        return ModulesRequest.model_validate_json(raw)
++    except ValidationError as e:
++        raise ValueError(f"bad `modules` object: {e.errors()[0]['msg']} ({e.errors()[0]['loc']})") from e
++
++
++def make_plan(req: ModulesRequest, already_done: Optional[Set[str]] = None, has_ingest: bool = True) -> Plan:
++    """already_done: modules whose output already exists on the project (used when re-running on an old project)."""
++    already_done = already_done or set()
++    requested = [m for m in ORDER if getattr(req, m)]
++    if not requested:
++        raise ValueError("Pick at least one module (tts, video, podcast, quiz, flashcard).")
++
++    run = set(requested)
++    todo = list(requested)
++    while todo:  # pull in requirements, and their requirements
++        for need in SPECS[todo.pop()].requires:
++            if need not in run and need not in already_done:
++                run.add(need)
++                todo.append(need)
++
++    ordered = [m for m in ORDER if m in run]
++    return Plan(
++        requested=requested,
++        run=ordered,
++        auto_enabled=[m for m in ordered if m not in requested],
++        has_ingest=has_ingest,
++    )
+diff --git a/server/modules/storage/__init__.py b/server/modules/storage/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/server/modules/storage/migrate.py b/server/modules/storage/migrate.py
+new file mode 100644
+index 0000000..0a22893
+--- /dev/null
++++ b/server/modules/storage/migrate.py
+@@ -0,0 +1,181 @@
++"""storage (always runs last): upload the generated files to R2, point the database at them, delete the local copies.
++
++Only what exists is uploaded: with no video module there are no videos, with no podcast no podcast file.
++"""
++import logging
++import mimetypes
++import os
++import shutil
++from pathlib import Path
++
++import boto3
++from botocore.config import Config
++from sqlmodel import Session, select
++
++from config import AUDIO_DIR, IMAGES_DIR, JSON_DIR, OUTPUT_VIDEO_DIR, PROCESS_PDF_DIR, VIDEO_ASSET
++from database import engine
++from model import Chunk, Project, now
++from utils.progress import no_progress
++
++log = logging.getLogger(__name__)
++
++STAGE = "migrating"
++
++
++# ---------------------------------------------------------------------------
++# R2 helpers
++# ---------------------------------------------------------------------------
++def _r2_client():
++    cfg = {k: os.environ.get(k, "").strip() for k in ("R2_ENDPOINT_URL", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")}
++    empty = [k for k, v in cfg.items() if not v]
++    if empty:
++        raise RuntimeError(f"R2 settings missing or empty in .env (restart the worker after editing it): {', '.join(empty)}")
++    return boto3.client(
++        "s3",
++        endpoint_url=cfg["R2_ENDPOINT_URL"],
++        aws_access_key_id=cfg["R2_ACCESS_KEY_ID"],
++        aws_secret_access_key=cfg["R2_SECRET_ACCESS_KEY"],
++        region_name="auto",
++        config=Config(signature_version="s3v4", retries={"max_attempts": 3}),
++    )
++
++
++def _bucket(env_name: str) -> str:
++    # R2 bucket names only allow lowercase letters, numbers and hyphens (no underscores).
++    value = os.getenv(env_name, "").strip()
++    if not value:
++        raise RuntimeError(f"{env_name} is missing or empty in .env (restart the worker after editing it)")
++    return value
++
++
++def _is_remote(path: str | None) -> bool:
++    return bool(path) and path.startswith(("http://", "https://", "r2://"))
++
++
++def _upload(client, bucket: str, local_path: str, key: str) -> str:
++    """Upload one file and return an r2://bucket/key reference. Raises if the file is missing."""
++    p = Path(local_path)
++    if not p.is_file():
++        raise FileNotFoundError(f"missing file for upload: {local_path}")
++    content_type = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
++    client.upload_file(str(p), bucket, key, ExtraArgs={"ContentType": content_type})
++    return f"r2://{bucket}/{key}"
++
++
++# ---------------------------------------------------------------------------
++# Cleanup helpers
++# ---------------------------------------------------------------------------
++def _safe_name(name: str | None) -> str:
++    """Guard against empty/odd names so rmtree/glob can never hit a parent dir."""
++    if not name or name.strip() in {".", ".."} or any(s in name for s in ("/", "\\")):
++        raise ValueError(f"unsafe project_name for cleanup: {name!r}")
++    return name.strip()
++
++
++def _rm_dir(base: Path, project_name: str) -> int:
++    target = base / project_name
++    if target.is_dir():
++        shutil.rmtree(target, ignore_errors=True)
++        return 1
++    return 0
++
++
++def _rm_dirs_starting_with(base: Path, project_name: str) -> int:
++    """video_assets/<project_name>_<chunk key>/ folders."""
++    removed = 0
++    if not base.is_dir():
++        return removed
++    for d in base.iterdir():
++        if d.is_dir() and d.name.startswith(f"{project_name}_"):
++            shutil.rmtree(d, ignore_errors=True)
++            removed += 1
++    return removed
++
++
++def _rm_files_containing(base: Path, project_name: str) -> int:
++    removed = 0
++    if not base.is_dir():
++        return removed
++    for f in base.rglob("*"):
++        if f.is_file() and project_name in f.name:
++            try:
++                f.unlink()
++                removed += 1
++            except OSError:
++                log.warning("could not delete %s", f)
++    return removed
++
++
++# ---------------------------------------------------------------------------
++# The job
++# ---------------------------------------------------------------------------
++def migrate_project(project_id: int, progress=None) -> dict:
++    progress = progress or no_progress
++    client = _r2_client()
++    progress(STAGE, "started", fraction=0.0)
++
++    with Session(engine) as session:
++        project = session.get(Project, project_id)
++        if not project:
++            raise ValueError(f"project {project_id} not found")
++
++        chunks = session.exec(
++            select(Chunk).where(Chunk.project_id == project_id).order_by(Chunk.index)
++        ).all()
++
++        # folder name used on disk (no fallback to the title: it could match other projects' files)
++        project_name = _safe_name(next((c.project_name for c in chunks if c.project_name), None))
++        prefix = f"projects/{project_id}"
++
++        uploaded = 0
++        total = len(chunks) * 2 + 2  # video + audio per chunk, cover, podcast
++
++        # ---- 1. upload + update DB paths (only what exists) ----
++        for c in chunks:
++            if c.video_url and not _is_remote(c.video_url):
++                key = f"{prefix}/{c.key}{Path(c.video_url).suffix or '.mp4'}"
++                c.video_url = _upload(client, _bucket("R2_BUCKET_VIDEOS"), c.video_url, key)
++            uploaded += 1
++
++            if c.audio and not _is_remote(c.audio):
++                key = f"{prefix}/{c.key}{Path(c.audio).suffix or '.mp3'}"
++                c.audio = _upload(client, _bucket("R2_BUCKET_AUDIO"), c.audio, key)
++            uploaded += 1
++
++            session.add(c)
++            progress(STAGE, "uploading", fraction=0.8 * uploaded / total)
++
++        if project.cover and not _is_remote(project.cover):
++            key = f"{prefix}/cover{Path(project.cover).suffix or '.jpg'}"
++            project.cover = _upload(client, _bucket("R2_BUCKET_COVERS"), project.cover, key)
++        uploaded += 1
++
++        if project.podcast_path and not _is_remote(project.podcast_path):
++            key = f"{prefix}/podcast{Path(project.podcast_path).suffix or '.wav'}"
++            project.podcast_path = _upload(client, _bucket("R2_BUCKET_AUDIO"), project.podcast_path, key)
++        uploaded += 1
++
++        video_ref = None
++        if any(c.video_url for c in chunks):  # video_path is the folder, each chunk has its own video_url
++            video_ref = f"r2://{_bucket('R2_BUCKET_VIDEOS')}/{prefix}"
++            project.video_path = video_ref  # was the local folder, which is deleted below
++        project.updated_at = now()
++        session.add(project)
++        session.commit()  # only commit after every upload succeeded
++
++    # ---- 2. cleanup local files (only reached if uploads + commit succeeded) ----
++    progress(STAGE, "cleaning", fraction=0.9)
++    removed_dirs = sum(_rm_dir(Path(base), project_name) for base in (OUTPUT_VIDEO_DIR, AUDIO_DIR))
++    removed_dirs += _rm_dirs_starting_with(Path(VIDEO_ASSET), project_name)
++    removed_files = sum(
++        _rm_files_containing(Path(base), project_name)
++        for base in (PROCESS_PDF_DIR, JSON_DIR, IMAGES_DIR)
++    )
++
++    return {
++        "dir": video_ref,
++        "project_id": project_id,
++        "project_name": project_name,
++        "removed_dirs": removed_dirs,
++        "removed_files": removed_files,
++    }
+diff --git a/server/modules/storage/tasks.py b/server/modules/storage/tasks.py
+new file mode 100644
+index 0000000..002b339
+--- /dev/null
++++ b/server/modules/storage/tasks.py
+@@ -0,0 +1,25 @@
++import logging
++import traceback
++
++from celery_app import celery_app
++from modules.base import make_progress
++from modules.storage.migrate import STAGE, migrate_project
++from task.task_status import fail_task, finish_task, log_step
++
++log = logging.getLogger(__name__)
++
++
++@celery_app.task(bind=True, name="modules.storage.run")
++def run(self, job_id: str, project_id: int):
++    """Always the last task: queued by modules/pipeline.py once every planned module has finished."""
++    try:
++        result = migrate_project(project_id, progress=make_progress(job_id))
++    except Exception as e:
++        log.exception("[job %s] storage failed", job_id[:8])
++        fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
++        raise
++
++    log_step(job_id, STAGE, "finished", msg=result["dir"] or "", fraction=1.0)
++    final = finish_task(job_id, video_path=result["dir"])  # done | partial | failed, from the module states
++    log.info("[job %s] finished as %s", job_id[:8], final)
++    return result
+diff --git a/server/modules/tts/__init__.py b/server/modules/tts/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/server/create_audo/convert_tts.py b/server/modules/tts/engine.py
+similarity index 65%
+rename from server/create_audo/convert_tts.py
+rename to server/modules/tts/engine.py
+index 9a22ade..438cc27 100644
+--- a/server/create_audo/convert_tts.py
++++ b/server/modules/tts/engine.py
+@@ -1,12 +1,13 @@
++"""The Kokoro text-to-speech engine. Used by the tts module and by the podcast module."""
+ import os
+ import re
+ 
+ import numpy as np
+-import random
+-from config import AUDIO_DIR
+ 
+-MODEL_PATH = "models/kokoro-v1.0.onnx"
+-VOICES_PATH = "models/voices-v1.0.bin"
++from config import AUDIO_DIR, BASE_DIR
++
++MODEL_PATH = os.path.join(BASE_DIR, "models", "kokoro-v1.0.onnx")
++VOICES_PATH = os.path.join(BASE_DIR, "models", "voices-v1.0.bin")
+ VOICE = "af_heart"
+ LANG = "en-us"
+ MAX_CHARS = 300
+@@ -40,23 +41,31 @@ def split_text(text, max_chars=MAX_CHARS):
+     return pieces
+ 
+ 
+-def convert_to_speech(text, filename, project_name):
+-    """Text -> wav in audio/. Returns the path."""
+-    import soundfile as sf
+-
++def synthesize(text, voice=VOICE):
++    """Text -> (float32 samples, sample rate). Empty text gives no samples."""
+     kokoro = get_kokoro()
+     parts, rate = [], 24000
+     for piece in split_text(text):
+-        samples, rate = kokoro.create(piece, voice=VOICE, speed=1.0, lang=LANG)
++        samples, rate = kokoro.create(piece, voice=voice, speed=1.0, lang=LANG)
+         pause = np.zeros(int(rate * PAUSE_SECONDS), dtype=np.float32)
+         parts += [np.asarray(samples, dtype=np.float32).reshape(-1), pause]
+ 
+     if not parts:
++        return np.zeros(0, dtype=np.float32), rate
++    return np.concatenate(parts), rate
++
++
++def convert_to_speech(text, filename, project_name):
++    """Text -> wav in audio/<project_name>/<filename>.wav. Returns the path."""
++    import soundfile as sf
++
++    samples, rate = synthesize(text)
++    if samples.size == 0:
+         raise ValueError(f"No audio generated for {filename!r} (empty text?)")
+ 
+     out_dir = os.path.join(AUDIO_DIR, project_name)
+     os.makedirs(out_dir, exist_ok=True)
+     out_path = os.path.join(out_dir, f"{filename}.wav")
+ 
+-    sf.write(out_path, np.concatenate(parts), rate)
+-    return out_path
+\ No newline at end of file
++    sf.write(out_path, samples, rate)
++    return out_path
+diff --git a/server/modules/tts/service.py b/server/modules/tts/service.py
+new file mode 100644
+index 0000000..9a2a529
+--- /dev/null
++++ b/server/modules/tts/service.py
+@@ -0,0 +1,28 @@
++"""tts module: the voice-over of every chunk -> audio/<project>/<chunk key>.wav, path saved on the chunk."""
++from sqlmodel import Session
++
++import crud
++from database import engine
++from modules.tts.engine import convert_to_speech
++from utils.progress import no_progress
++
++STAGE = "tts"
++
++
++def run_tts(project_id: int, progress=None) -> int:
++    progress = progress or no_progress
++
++    with Session(engine) as session:
++        chunks = [(c.id, c.key, c.text, c.project_name) for c in crud.get_project_chunks(session, project_id)]
++    if not chunks:
++        raise ValueError(f"project {project_id} has no chunks")
++
++    total = len(chunks)
++    for i, (chunk_id, key, text, project_name) in enumerate(chunks, start=1):
++        progress(STAGE, "audio", chunk=i, total=total, msg=key, fraction=(i - 1) / total)
++        path = convert_to_speech(text, key, project_name)
++        with Session(engine) as session:
++            crud.update_chunk(session, chunk_id, audio=path)
++
++    progress(STAGE, "finished", msg=f"{total} audio files", fraction=1.0)
++    return total
+diff --git a/server/modules/tts/tasks.py b/server/modules/tts/tasks.py
+new file mode 100644
+index 0000000..b1272e2
+--- /dev/null
++++ b/server/modules/tts/tasks.py
+@@ -0,0 +1,8 @@
++from celery_app import celery_app
++from modules.base import run_module
++from modules.tts.service import run_tts
++
++
++@celery_app.task(bind=True, name="modules.tts.run")
++def run(self, job_id: str, project_id: int):
++    return run_module("tts", job_id, project_id, lambda progress: run_tts(project_id, progress))
+diff --git a/server/modules/video/__init__.py b/server/modules/video/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/server/modules/video/service.py b/server/modules/video/service.py
+new file mode 100644
+index 0000000..43fe716
+--- /dev/null
++++ b/server/modules/video/service.py
+@@ -0,0 +1,43 @@
++"""video module: one video per chunk, built on the tts voice-over.
++
++The video engine itself stays in create_video/ (templates, fonts, background sounds live there).
++This file only gathers its input from the database and saves the result.
++"""
++from sqlmodel import Session
++
++import crud
++from create_video.compile_video import compile_video
++from database import engine
++from model import Project
++from utils.progress import no_progress
++
++STAGE = "creating_video"
++
++
++def run_video(project_id: int, progress=None) -> dict:
++    progress = progress or no_progress
++
++    with Session(engine) as session:
++        project = session.get(Project, project_id)
++        if not project:
++            raise ValueError(f"project {project_id} not found")
++        json_path = project.json_path
++        chunks = {
++            c.key: {"text": c.text, "audio": c.audio, "project_name": c.project_name}
++            for c in crud.get_project_chunks(session, project_id)
++        }
++    if not chunks:
++        raise ValueError(f"project {project_id} has no chunks")
++
++    no_audio = [key for key, c in chunks.items() if not c["audio"]]
++    if no_audio:
++        raise ValueError(f"the video needs the tts voice-over, but these chunks have none: {', '.join(no_audio)}")
++
++    result = compile_video(json_path, project_id, progress=progress, chunks=chunks)
++
++    with Session(engine) as session:
++        crud.set_video_path(session, project_id, result["dir"])
++
++    if result["failed"]:  # the videos that were made are kept and still get uploaded
++        raise RuntimeError(f"{len(result['failed'])} of {len(chunks)} chunk video(s) failed: {result['failed']}")
++    return result
+diff --git a/server/modules/video/tasks.py b/server/modules/video/tasks.py
+new file mode 100644
+index 0000000..7709d5d
+--- /dev/null
++++ b/server/modules/video/tasks.py
+@@ -0,0 +1,8 @@
++from celery_app import celery_app
++from modules.base import run_module
++from modules.video.service import run_video
++
++
++@celery_app.task(bind=True, name="modules.video.run")
++def run(self, job_id: str, project_id: int):
++    return run_module("video", job_id, project_id, lambda progress: run_video(project_id, progress))
+diff --git a/server/seed_redis.py b/server/seed_redis.py
+index bbb9b96..c7b1702 100644
+--- a/server/seed_redis.py
++++ b/server/seed_redis.py
+@@ -12,7 +12,7 @@ from sqlmodel import Session, select
+ 
+ from database import engine
+ from model import Project
+-from task.task import migrate_and_cleanup
++from modules.storage.tasks import run as migrate_and_cleanup
+ from task.task_status import init_task, log_step, update_task
+ 
+ 
+@@ -39,7 +39,7 @@ def main():
+ 
+     if "--no-queue" in sys.argv:
+         return
+-    migrate_and_cleanup.delay(project_id, task_id)
++    migrate_and_cleanup.delay(task_id, project_id)
+     print("migrate_and_cleanup queued. Watch the worker log, or poll your status endpoint with this task id.")
+ 
+ 
+diff --git a/server/task/task.py b/server/task/task.py
+deleted file mode 100644
+index 8b72674..0000000
+--- a/server/task/task.py
++++ /dev/null
+@@ -1,249 +0,0 @@
+-import logging
+-import mimetypes
+-import os
+-import shutil
+-import traceback
+-from pathlib import Path
+-
+-import boto3
+-from botocore.config import Config
+-from sqlmodel import Session, select
+-
+-import crud
+-from celery_app import celery_app
+-from config import AUDIO_DIR, IMAGES_DIR, JSON_DIR, OUTPUT_VIDEO_DIR, PROCESS_PDF_DIR, VIDEO_ASSET
+-from create_video.compile_video import compile_video
+-from database import engine
+-from model import Chunk, Project, now
+-from task.task_status import fail_task, log_step, update_task
+-from utils.process_pdf import process_pdf
+-
+-log = logging.getLogger(__name__)
+-
+-# must also exist in task_status.STAGE_RANGE (see below)
+-MIGRATE_STAGE = "migrating"
+-
+-# The heavy libraries (whisper, moviepy, ...) are imported inside the tasks,
+-# so the API process doesn't load them just to queue a job.
+-
+-
+-def make_progress(job_id):
+-    """The function process_pdf / compile_video call to report what they are doing."""
+-
+-    def progress(stage, step, **kwargs):
+-        try:
+-            log_step(job_id, stage, step, **kwargs)
+-        except Exception:  # a Redis hiccup must never kill the real job
+-            log.exception("could not write progress")
+-
+-    return progress
+-
+-
+-# ---------- Stage 1: pdf -> chunks, summary, quiz, audio ----------
+-@celery_app.task(bind=True)
+-def run_process_pdf(self, pdf_path: str, filename: str, user_id: int, task_id: int):
+-    job_id = self.request.id  # the API creates the status record with this same id
+-    update_task(job_id, status="processing_pdf")
+-
+-    try:
+-        result = process_pdf(pdf_path, filename, user_id, task_id, progress=make_progress(job_id))
+-    except Exception as e:
+-        log.exception("[job %s] stage 1 failed", job_id[:8])
+-        fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
+-        raise
+-
+-    update_task(
+-        job_id,
+-        json_path=result["json_path"],
+-        project_id=result["project_id"],
+-        project_name=result["title"],
+-    )
+-    log_step(job_id, "creating_video", "queued", msg="waiting for the video worker", fraction=0.0)
+-
+-    # stage 2 starts as soon as stage 1 is done
+-    run_video_pipeline.delay(result["json_path"], result["project_id"], job_id)
+-    return result
+-
+-
+-# ---------- Stage 2: chunks -> video ----------
+-@celery_app.task(bind=True)
+-def run_video_pipeline(self, json_path: str, project_id: int, job_id: str):
+-    try:
+-        result = compile_video(json_path, project_id, progress=make_progress(job_id))  # {"dir": video_path, "status": True}
+-
+-        with Session(engine) as session:
+-            crud.set_video_path(session, project_id, result["dir"])
+-
+-    except Exception as e:
+-        log.exception("[job %s] stage 2 failed", job_id[:8])
+-        fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
+-        raise
+-
+-    log_step(job_id, "creating_video", "finished", msg=result["dir"], fraction=1.0)
+-    # "done" is set by migrate_and_cleanup, once the files are safely in R2
+-    migrate_and_cleanup.delay(project_id, job_id)
+-    return result
+-
+-
+-# ---------- Stage 3: migrate files to R2 and clean up ----------
+-# Single-file version: R2 client, helpers and the Celery task all live here.
+-
+-
+-# ---------------------------------------------------------------------------
+-# R2 helpers
+-# ---------------------------------------------------------------------------
+-def _r2_client():
+-    cfg = {k: os.environ.get(k, "").strip() for k in ("R2_ENDPOINT_URL", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")}
+-    empty = [k for k, v in cfg.items() if not v]
+-    if empty:
+-        raise RuntimeError(f"R2 settings missing or empty in .env (restart the worker after editing it): {', '.join(empty)}")
+-    return boto3.client(
+-        "s3",
+-        endpoint_url=cfg["R2_ENDPOINT_URL"],
+-        aws_access_key_id=cfg["R2_ACCESS_KEY_ID"],
+-        aws_secret_access_key=cfg["R2_SECRET_ACCESS_KEY"],
+-        region_name="auto",
+-        config=Config(signature_version="s3v4", retries={"max_attempts": 3}),
+-    )
+-
+-
+-def _is_remote(path: str | None) -> bool:
+-    return bool(path) and path.startswith(("http://", "https://", "r2://"))
+-
+-
+-def _upload(client, bucket: str, local_path: str, key: str) -> str:
+-    """Upload one file and return an r2://bucket/key reference. Raises if the file is missing."""
+-    p = Path(local_path)
+-    if not p.is_file():
+-        raise FileNotFoundError(f"missing file for upload: {local_path}")
+-    content_type = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+-    client.upload_file(str(p), bucket, key, ExtraArgs={"ContentType": content_type})
+-    return f"r2://{bucket}/{key}"
+-
+-
+-# ---------------------------------------------------------------------------
+-# Cleanup helpers
+-# ---------------------------------------------------------------------------
+-def _safe_name(name: str | None) -> str:
+-    """Guard against empty/odd names so rmtree/glob can never hit a parent dir."""
+-    if not name or name.strip() in {".", ".."} or any(s in name for s in ("/", "\\")):
+-        raise ValueError(f"unsafe project_name for cleanup: {name!r}")
+-    return name.strip()
+-
+-
+-def _rm_dir(base: Path, project_name: str) -> int:
+-    target = base / project_name
+-    if target.is_dir():
+-        shutil.rmtree(target, ignore_errors=True)
+-        return 1
+-    return 0
+-
+-
+-def _rm_dirs_starting_with(base: Path, project_name: str) -> int:
+-    """video_assets/<project_name>_<chunk key>/ folders."""
+-    removed = 0
+-    if not base.is_dir():
+-        return removed
+-    for d in base.iterdir():
+-        if d.is_dir() and d.name.startswith(f"{project_name}_"):
+-            shutil.rmtree(d, ignore_errors=True)
+-            removed += 1
+-    return removed
+-
+-
+-def _rm_files_containing(base: Path, project_name: str) -> int:
+-    removed = 0
+-    if not base.is_dir():
+-        return removed
+-    for f in base.rglob("*"):
+-        if f.is_file() and project_name in f.name:
+-            try:
+-                f.unlink()
+-                removed += 1
+-            except OSError:
+-                log.warning("could not delete %s", f)
+-    return removed
+-
+-
+-# ---------------------------------------------------------------------------
+-# Task
+-# ---------------------------------------------------------------------------
+-@celery_app.task(bind=True)
+-def migrate_and_cleanup(self, project_id: int, job_id: str):
+-    try:
+-        # R2 bucket names only allow lowercase letters, numbers and hyphens (no underscores).
+-        # A missing variable fails right here with a clear KeyError, not on the first upload.
+-        cover_bucket = os.getenv("R2_BUCKET_COVERS")
+-        video_bucket = os.getenv("R2_BUCKET_VIDEOS")
+-        audio_bucket = os.getenv("R2_BUCKET_AUDIO")
+-        client = _r2_client()
+-        log_step(job_id, MIGRATE_STAGE, "started", fraction=0.0)
+-
+-        with Session(engine) as session:
+-            project = session.get(Project, project_id)
+-            if not project:
+-                raise ValueError(f"project {project_id} not found")
+-
+-            chunks = session.exec(
+-                select(Chunk).where(Chunk.project_id == project_id).order_by(Chunk.index)
+-            ).all()
+-
+-            # folder name used on disk (no fallback to the title: it could match other projects' files)
+-            project_name = _safe_name(next((c.project_name for c in chunks if c.project_name), None))
+-            prefix = f"projects/{project_id}"
+-            video_ref = f"r2://{video_bucket}/{prefix}"
+-
+-            uploaded = 0
+-            total = len(chunks) * 2 + 1  # video + audio per chunk + cover
+-
+-            # ---- 1. upload + update DB paths ----
+-            for c in chunks:
+-                if c.video_url and not _is_remote(c.video_url):
+-                    key = f"{prefix}/{c.key}{Path(c.video_url).suffix or '.mp4'}"
+-                    c.video_url = _upload(client, video_bucket, c.video_url, key)
+-                uploaded += 1
+-
+-                if c.audio and not _is_remote(c.audio):
+-                    key = f"{prefix}/{c.key}{Path(c.audio).suffix or '.mp3'}"
+-                    c.audio = _upload(client, audio_bucket, c.audio, key)
+-                uploaded += 1
+-
+-                session.add(c)
+-                log_step(job_id, MIGRATE_STAGE, "uploading", fraction=0.8 * uploaded / total)
+-
+-            if project.cover and not _is_remote(project.cover):
+-                key = f"{prefix}/cover{Path(project.cover).suffix or '.jpg'}"
+-                project.cover = _upload(client, cover_bucket, project.cover, key)
+-            uploaded += 1
+-
+-            project.video_path = video_ref  # was the local folder, which is deleted below
+-            project.updated_at = now()
+-            session.add(project)
+-            session.commit()  # only commit after every upload succeeded
+-
+-        # ---- 2. cleanup local files (only reached if uploads + commit succeeded) ----
+-        log_step(job_id, MIGRATE_STAGE, "cleaning", fraction=0.9)
+-        removed_dirs = sum(_rm_dir(Path(base), project_name) for base in (OUTPUT_VIDEO_DIR, AUDIO_DIR))
+-        removed_dirs += _rm_dirs_starting_with(Path(VIDEO_ASSET), project_name)
+-        removed_files = sum(
+-            _rm_files_containing(Path(base), project_name)
+-            for base in (PROCESS_PDF_DIR, JSON_DIR, IMAGES_DIR)
+-        )
+-
+-        result = {
+-            "dir": video_ref,
+-            "project_id": project_id,
+-            "project_name": project_name,
+-            "removed_dirs": removed_dirs,
+-            "removed_files": removed_files,
+-        }
+-
+-    except Exception as e:
+-        log.exception("[job %s] stage 3 failed", job_id[:8])
+-        fail_task(job_id, f"{type(e).__name__}: {e}", traceback.format_exc())
+-        raise
+-
+-    log_step(job_id, MIGRATE_STAGE, "finished", msg=result["dir"], fraction=1.0)
+-    update_task(job_id, status="done", percent=100, video_path=result["dir"])
+-    return result
+-
+diff --git a/server/task/task_status.py b/server/task/task_status.py
+index 224da75..42bbaab 100644
+--- a/server/task/task_status.py
++++ b/server/task/task_status.py
+@@ -2,17 +2,28 @@
+ 
+ One record per upload, key  task:<task_id>
+ {
+-  "status":   "pending" | "processing_pdf" | "creating_video" | "done" | "failed",
++  "status":   "pending" | "processing_pdf" | "tts" | "quiz" | ... | "migrating" | "done" | "partial" | "failed",
+   "percent":  0-100,
+-  "current":  {"stage", "step", "chunk", "total_chunks", "msg"},   <- what it is doing right now
+-  "events":   [ ... every step so far, with time ... ],             <- history
+-  "error", "failed_at", "traceback"                                 <- only when it failed
++  "modules":  {"tts": "done", "video": "running", "quiz": "failed", ...},   <- one state per module
++               waiting -> queued -> running -> done | failed | skipped
++  "module_errors": {"quiz": "ValueError: ..."},                             <- why a module failed / was skipped
++  "plan":     {"requested", "auto_enabled", "run", "weights"},
++  "current":  {"stage", "step", "chunk", "total_chunks", "msg"},            <- what it is doing right now
++  "events":   [ ... every step so far, with time ... ],                      <- history
++  "error", "failed_at", "traceback"                                          <- only when the whole job failed
+ }
++
++"done"    = every module worked.   "partial" = some modules failed, the rest are saved and usable.
++"failed"  = the job could not continue (the pdf could not be read, or every module failed).
++
++Modules run in separate Celery tasks, maybe on separate workers, so every change to the record
++is made under a Redis lock (read -> change -> write must not interleave).
+ """
+ import json
+ import logging
++from contextlib import contextmanager
+ from datetime import datetime, timezone
+-from typing import Optional
++from typing import Callable, Optional
+ 
+ from redis_client import redis_client
+ 
+@@ -21,16 +32,42 @@ log = logging.getLogger(__name__)
+ TTL = 60 * 60 * 24  # 24h
+ MAX_EVENTS = 300
+ 
+-# the whole job is 0-100%: stage 1 is the first 40%, the video the rest
++# records made without a plan (seed_redis.py, old jobs): stage 1 is the first 40%, the video the rest
+ STAGE_RANGE = {"processing_pdf": (0, 40), "creating_video": (40, 100)}
+ 
++# progress stage name -> the name used in the plan weights
++STAGE_TO_MODULE = {"processing_pdf": "ingest", "creating_video": "video", "migrating": "storage"}
++
++TERMINAL_MODULE_STATES = ("done", "failed", "skipped")
++FINAL_STATUSES = ("done", "partial", "failed")
++
+ 
+ def _now():
+     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+ 
+ 
+-def init_task(task_id: str, task_type: str, project_name: str, **fields):
+-    """Called by the API before the job is queued."""
++def _key(task_id):
++    return f"task:{task_id}"
++
++
++@contextmanager
++def _locked(task_id):
++    with redis_client.lock(f"lock:task:{task_id}", timeout=10, blocking_timeout=5):
++        yield
++
++
++def mutate_task(task_id: str, change: Callable[[dict], None]) -> dict:
++    """Read the record, let `change` edit it, write it back; nobody else can edit it in between."""
++    with _locked(task_id):
++        raw = redis_client.get(_key(task_id))
++        data = json.loads(raw) if raw else {}
++        change(data)
++        redis_client.set(_key(task_id), json.dumps(data), ex=TTL)
++        return data
++
++
++def init_task(task_id: str, task_type: str, project_name: str, plan: Optional[dict] = None, **fields):
++    """Called by the API before the job is queued. `plan` = Plan.to_dict() (see modules/registry.py)."""
+     payload = {
+         "task_type": task_type,
+         "status": "pending",
+@@ -43,50 +80,109 @@ def init_task(task_id: str, task_type: str, project_name: str, **fields):
+         "events": [],
+         **fields,
+     }
+-    redis_client.set(f"task:{task_id}", json.dumps(payload), ex=TTL)
++    if plan:
++        payload["plan"] = plan
++        payload["weights"] = plan["weights"]
++        payload["modules"] = {m: "waiting" for m in plan["run"]}
++        payload["module_errors"] = {}
++        payload["module_progress"] = {}
++    redis_client.set(_key(task_id), json.dumps(payload), ex=TTL)
+ 
+ 
+ def update_task(task_id: str, **fields):
+     """Merge fields into an existing task record."""
+-    key = f"task:{task_id}"
+-    raw = redis_client.get(key)
+-    data = json.loads(raw) if raw else {}
+-    data.update(fields)
+-    redis_client.set(key, json.dumps(data), ex=TTL)
++    mutate_task(task_id, lambda d: d.update(fields))
+ 
+ 
+ def get_task(task_id: str) -> Optional[dict]:
+-    raw = redis_client.get(f"task:{task_id}")
++    raw = redis_client.get(_key(task_id))
+     return json.loads(raw) if raw else None
+ 
+ 
++def _percent(data: dict, stage: str, fraction: float) -> float:
++    weights = data.get("weights")
++    if not weights:  # record without a plan
++        lo, hi = STAGE_RANGE.get(stage, (0, 100))
++        return round(lo + (hi - lo) * fraction, 1)
++    progress = data.get("module_progress", {})
++    total = sum(weights.values())
++    done = sum(w * progress.get(name, 0.0) for name, w in weights.items())
++    return round(100 * done / total, 1)
++
++
+ def log_step(task_id, stage, step, chunk=None, total=None, msg="", fraction=0.0, record=True):
+     """Say what the job is doing now.
+     fraction = how far through this stage (0 to 1). record=False updates the numbers
+     without adding a line to the history (used for the frame counter while rendering)."""
+-    lo, hi = STAGE_RANGE.get(stage, (0, 100))
+-    percent = round(lo + (hi - lo) * max(0.0, min(1.0, fraction)), 1)
++    fraction = max(0.0, min(1.0, fraction))
++    module = STAGE_TO_MODULE.get(stage, stage)
+     current = {"stage": stage, "step": step, "chunk": chunk, "total_chunks": total, "msg": msg}
+-
+-    data = get_task(task_id) or {}
+-    events = data.get("events", [])
+-    if record:
+-        events.append({"at": _now(), "percent": percent, **current})
+-    update_task(task_id, status=stage, percent=percent, current=current, events=events[-MAX_EVENTS:])
++    percent = 0.0
++
++    def change(data):
++        nonlocal percent
++        data.setdefault("module_progress", {})[module] = fraction
++        percent = _percent(data, stage, fraction)
++        events = data.get("events", [])
++        if record:
++            events.append({"at": _now(), "percent": percent, **current})
++        data["percent"] = percent
++        data["current"] = current
++        data["events"] = events[-MAX_EVENTS:]
++        if data.get("status") not in FINAL_STATUSES:  # a late message must not reopen a finished job
++            data["status"] = stage
++
++    mutate_task(task_id, change)
+ 
+     if record:
+         where = f" | chunk {chunk}/{total}" if chunk else ""
+         log.info("[job %s] %s | %s%s %s (%s%%)", task_id[:8], stage, step, where, msg, percent)
+ 
+ 
++def set_module(task_id: str, name: str, state: str, error: Optional[str] = None):
++    """waiting -> queued -> running -> done | failed | skipped"""
++
++    def change(data):
++        data.setdefault("modules", {})[name] = state
++        if error:
++            data.setdefault("module_errors", {})[name] = error
++        if state in TERMINAL_MODULE_STATES:  # a finished module counts as 100% of its share
++            data.setdefault("module_progress", {})[name] = 1.0
++            if data.get("weights"):
++                data["percent"] = _percent(data, name, 1.0)
++
++    mutate_task(task_id, change)
++
++
+ def fail_task(task_id, error: str, traceback_text: str = ""):
+-    """Mark the job as failed and keep WHERE it was (the last step it started)."""
+-    data = get_task(task_id) or {}
+-    update_task(
+-        task_id,
+-        status="failed",
+-        error=error,
+-        failed_at=data.get("current"),
+-        traceback=traceback_text[-4000:],
+-        failed_time=_now(),
+-    )
++    """Mark the whole job as failed and keep WHERE it was (the last step it started)."""
++
++    def change(data):
++        data.update(
++            status="failed",
++            error=error,
++            failed_at=data.get("current"),
++            traceback=traceback_text[-4000:],
++            failed_time=_now(),
++        )
++
++    mutate_task(task_id, change)
++
++
++def finish_task(task_id: str, **fields) -> str:
++    """Last step of a job. Decides done / partial / failed from the module states. Returns the status."""
++    final = "done"
++
++    def change(data):
++        nonlocal final
++        states = list((data.get("modules") or {}).values())
++        if states and all(s in ("failed", "skipped") for s in states):
++            final = "failed"
++            data.setdefault("error", "every module failed, see module_errors")
++        elif any(s in ("failed", "skipped") for s in states):
++            final = "partial"
++        data.update(status=final, percent=100, finished_time=_now(), **fields)
++        data.setdefault("module_progress", {})["storage"] = 1.0
++
++    mutate_task(task_id, change)
++    return final
+diff --git a/server/utils/progress.py b/server/utils/progress.py
+index 2fbd7be..ccaa631 100644
+--- a/server/utils/progress.py
++++ b/server/utils/progress.py
+@@ -1,7 +1,7 @@
+ def no_progress(*args, **kwargs):
+     """Used when nobody is watching (tests, running a function by hand).
+ 
+-    The real one is made in task/task.py and writes into Redis. Both are called like:
++    The real one is made in modules/base.py and writes into Redis. Both are called like:
+         progress("processing_pdf", "audio", chunk=2, total=5, msg="chunk_2", fraction=0.4)
+     """
+     return None
+diff --git a/server/utils/r2_urls.py b/server/utils/r2_urls.py
+index f90c3ce..1b6bef1 100644
+--- a/server/utils/r2_urls.py
++++ b/server/utils/r2_urls.py
+@@ -35,6 +35,7 @@ def r2_url(ref):
+ def project_out(project):
+     d = project.model_dump()
+     d["cover"] = r2_url(d.get("cover"))
++    d["podcast_path"] = r2_url(d.get("podcast_path"))
+     # video_path is a folder (r2://bucket/projects/1), not a file: use each chunk's video_url instead
+     return d
+ 
+diff --git a/server/utils/use_llm.py b/server/utils/use_llm.py
+index 17492f1..9ef6595 100644
+--- a/server/utils/use_llm.py
++++ b/server/utils/use_llm.py
+@@ -47,19 +47,6 @@ def summarize_text(text):
+     return ask_llm("Summarize this text in 2-3 sentences:\n\n" + text)
+ 
+ 
+-def convert_to_quiz(text):
+-    """List of {"question", "options", "answer"}."""
+-    quiz = ask_llm_json(
+-        "Write 3 multiple-choice questions based on the text below. "
+-        "Reply with ONLY a JSON array, no other text, like this:\n"
+-        '[{"question": "...", "options": ["A text", "B text", "C text", "D text"], "answer": "A"}]\n\n'
+-        "Text:\n" + text
+-    )
+-    if not isinstance(quiz, list):
+-        return []
+-    return [q for q in quiz if isinstance(q, dict) and "question" in q]
+-
+-
+ def generate_visuals(text):
+     """Search ideas for stock footage: [{"query": "city traffic", "type": "image" | "video"}, ...]"""
+     ideas = ask_llm_json(
+diff --git a/server/watch_job.py b/server/watch_job.py
+index e705c98..9958cf2 100644
+--- a/server/watch_job.py
++++ b/server/watch_job.py
+@@ -33,8 +33,12 @@ def watch(task_id, base_url="http://localhost:8000", interval=2.0, get=requests.
+             out(f"          {percent:5.1f}%  rendering: {cur.get('msg')}")
+         last_percent = percent
+ 
+-        if task["status"] == "done":
+-            out(f"DONE  video: {task.get('video_path')}   project_id: {task.get('project_id')}")
++        if task["status"] in ("done", "partial"):
++            label = "DONE" if task["status"] == "done" else "DONE, BUT SOME MODULES FAILED"
++            out(f"{label}  project_id: {task.get('project_id')}   video: {task.get('video_path') or '-'}")
++            for name, state in (task.get("modules") or {}).items():
++                why = (task.get("module_errors") or {}).get(name)
++                out(f"   {name:<10} {state}" + (f"   {why}" if why else ""))
+             return task
+         if task["status"] == "failed":
+             at = task.get("failed_at") or {}

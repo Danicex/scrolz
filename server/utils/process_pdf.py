@@ -9,7 +9,7 @@ from sqlmodel import Session
 import crud
 from config import IMAGES_DIR, JSON_DIR
 from database import engine
-from server.create_audo.convert_tts import convert_to_speech
+from utils.convert_tts import convert_to_speech
 from utils.progress import no_progress
 from utils.use_llm import convert_to_quiz, summarize_text
 

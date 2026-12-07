@@ -1,4 +1,5 @@
 // lib/screens/profile/profile_screen.dart
+import 'package:clerk_flutter/clerk_flutter.dart';
 import 'package:flutter/material.dart';
 
 import '../../models/user_models.dart';
@@ -126,6 +127,8 @@ class _ProfileBody extends StatelessWidget {
         ),
         const SizedBox(height: 32),
         ..._menu.map((e) => _MenuCard(entry: e)),
+        const SizedBox(height: 12),
+        const _LogoutButton(),
       ],
     );
   }
@@ -180,6 +183,67 @@ class _MenuCard extends StatelessWidget {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LogoutButton extends StatefulWidget {
+  const _LogoutButton();
+
+  @override
+  State<_LogoutButton> createState() => _LogoutButtonState();
+}
+
+class _LogoutButtonState extends State<_LogoutButton> {
+  bool _busy = false;
+
+  Future<void> _logout() async {
+    final ok = await ApiHelper.confirm(
+      context,
+      title: 'Log out?',
+      message: 'You will need to sign in again to use Scrolz.',
+      confirmText: 'Log out',
+    );
+    if (!ok || !mounted) return;
+
+    setState(() => _busy = true);
+    final auth = ClerkAuth.of(context, listen: false);
+    final navigator = Navigator.of(context);
+    try {
+      await ApiHelper.clearToken(); // drop your backend JWT
+      await auth.signOut(); // end the Clerk session
+      // Close any pushed screens so the root ClerkAuthBuilder shows HomePage
+      navigator.popUntil((route) => route.isFirst);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Logout failed: $e')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 54,
+      child: OutlinedButton.icon(
+        onPressed: _busy ? null : _logout,
+        icon: _busy
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.logout_rounded),
+        label: Text(_busy ? 'Logging out…' : 'Log out'),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: Colors.redAccent,
+          side: const BorderSide(color: Colors.redAccent),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
         ),
       ),
     );
