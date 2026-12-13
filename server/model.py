@@ -187,6 +187,7 @@ class ChatMessage(SQLModel, table=True):
     __tablename__ = "chat_messages"
 
     id: Optional[int] = Field(default=None, primary_key=True)
+    chat_id: Optional[int] = Field(default=None, foreign_key="chat_history.id", index=True)
     user_id: int = Field(foreign_key="users.id", index=True)
     project_id: Optional[int] = Field(default=None, foreign_key="projects.id", index=True)
     chunk_index: Optional[int] = None
@@ -194,6 +195,15 @@ class ChatMessage(SQLModel, table=True):
     answer: str
     created_at: datetime = Field(default_factory=now)
     
+class ChatHistory(SQLModel, table=True):
+    __tablename__ = "chat_history"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    title: str = Field(default="New chat")
+    created_at: datetime = Field(default_factory=now)
+    updated_at: datetime = Field(default_factory=now)
+
     
 class Saved(SQLModel, table=True):
     __tablename__ = "saved"

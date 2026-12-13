@@ -1,10 +1,9 @@
 import os
 from typing import Optional
 
-from sqlmodel import Session, select
+from sqlmodel import Session, select, func
 from database import SessionDep
-from model import Chunk, Project, User, Settings, now
-from model import Chunk, Project, User, UserSettings, UserBilling, ChatMessage, UserActivity, ActivityType, Saved, now
+from model import ( Chunk, Project, User, UserSettings, UserBilling, ChatMessage, UserActivity, ActivityType, Saved, ChatHistory, now)
 
 obj_map = {
     "project": Project,
@@ -14,6 +13,8 @@ obj_map = {
     "settings": UserSettings,
     "billing": UserBilling,
     "activity": UserActivity,
+    "chat": ChatMessage,            # was missing
+    "chat_history": ChatHistory,
 }
 # ---------- user ----------
 def get_user_by_clerk_id(session: Session, clerk_id: str):
@@ -360,7 +361,17 @@ def get_chunk_by_index(session: Session, project_id: int, index: int):
     return session.exec(
         select(Chunk).where(Chunk.project_id == project_id, Chunk.index == index)
     ).first()
+    
+def get_all_chunk(session: Session, project_id: int):
+    return session.exec(
+        select(Chunk).where(Chunk.project_id == project_id)
+    ).first()
 
+def count_project_chunks(session: Session, project_id: int) -> int:
+    """Cheap indexed COUNT, used to tell whether the Redis copy of a project is complete."""
+    return session.exec(
+        select(func.count()).select_from(Chunk).where(Chunk.project_id == project_id)
+    ).one()
 
 def list_chat_messages(session: Session, user_id: int, project_id: Optional[int] = None,
                        chunk_index: Optional[int] = None, limit: int = 50):
@@ -378,3 +389,40 @@ def list_chat_messages(session: Session, user_id: int, project_id: Optional[int]
     return list(reversed(rows))
 
     
+# ---------- chat history (a ChatHistory holds many ChatMessage rows) ----------
+def list_chat_histories(session: Session, user_id: int):
+    """The user's chats, most recently active first."""
+    return session.exec(
+        select(ChatHistory)
+        .where(ChatHistory.user_id == user_id)
+        .order_by(ChatHistory.updated_at.desc())
+    ).all()
+
+
+def list_chat_thread(session: Session, user_id: int, chat_id: int, limit: Optional[int] = None):
+    """Messages of one chat, oldest first. With `limit`, only the latest N."""
+    stmt = select(ChatMessage).where(
+        ChatMessage.user_id == user_id, ChatMessage.chat_id == chat_id
+    )
+    if limit is None:
+        return session.exec(stmt.order_by(ChatMessage.id.asc())).all()
+    rows = session.exec(stmt.order_by(ChatMessage.id.desc()).limit(limit)).all()
+    return list(reversed(rows))
+
+
+def touch_chat_history(session: Session, chat_id: int):
+    """Move a chat to the top of the list after a new message."""
+    return update_data("chat_history", chat_id, {"updated_at": now()}, session)
+
+
+def delete_chat_history(session: Session, user_id: int, chat_id: int) -> bool:
+    """Delete a chat and its messages, only if it belongs to the user."""
+    chat = get_user_single_data(chat_id, "chat_history", session, user_id)
+    if not chat:
+        return False
+    for message in session.exec(select(ChatMessage).where(ChatMessage.chat_id == chat_id)).all():
+        session.delete(message)
+    session.flush()  # messages go before the chat row they point to
+    session.delete(chat)
+    session.commit()
+    return True

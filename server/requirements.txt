@@ -19,3 +19,4 @@ pydantic
 PyJWT[crypto]
 boto3
 pymupdf
+

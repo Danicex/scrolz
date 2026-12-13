@@ -1,27 +1,23 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/app_theme.dart';
-import '../../core/utils/api_helper.dart';
-
-enum _ChatMode { instant, expert, vision }
-
-enum _Role { user, assistant }
-
-class _Msg {
-  _Msg(this.role, this.text, {this.isError = false});
-  final _Role role;
-  final String text;
-  final bool isError;
-}
+import '../../models/chat_models.dart';
+import 'chat_controller.dart';
+import '../../models/library_models.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({
     super.key,
+    this.controller,
     this.asPage = false,
     this.projectId,
     this.chunkId,
     this.contextLabel,
     this.contextText,
   });
+
+  /// Chat tab: DashboardScreen owns the controller so the side drawer can share it.
+  /// Leave null for the reader's "Ask AI" page; it then makes its own.
+  final ChatController? controller;
 
   /// true when pushed from the reader (adds a Scaffold + back button).
   /// false when used as a tab body, exactly as before.
@@ -38,116 +34,52 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  _ChatMode _mode = _ChatMode.instant;
+  late final ChatController _c;
+  late final bool _ownsController;
+
   final _controller = TextEditingController();
   final _scroll = ScrollController();
-  final List<_Msg> _messages = [];
-  bool _sending = false;
-  bool _loadingHistory = true;
+  int _lastCount = 0;
+  bool _lastSending = false;
 
   bool get _hasContext => (widget.contextText ?? '').trim().isNotEmpty;
-
-  static const _subtitles = {
-    _ChatMode.instant: 'Instant responses for daily conversations',
-    _ChatMode.expert: 'Deeper reasoning for complex questions',
-    _ChatMode.vision: 'Analyze and discuss images',
-  };
-
-  static const _titles = {
-    _ChatMode.instant: 'Instant',
-    _ChatMode.expert: 'Expert',
-    _ChatMode.vision: 'Vision',
-  };
 
   @override
   void initState() {
     super.initState();
-    _loadHistory();
-  }
-
-  // --------------------------------------------------------------- history
-  Future<void> _loadHistory() async {
-    final res = await ApiHelper.get<List<_Msg>>(
-      '/chat/chat/history',
-      query: {
-        if (widget.projectId != null) 'project_id': widget.projectId,
-        if (widget.chunkId != null) 'chunk_id': widget.chunkId,
-      },
-      parser: (json) => [
-        for (final m in json as List) ...[
-          _Msg(_Role.user, m['question'] as String),
-          _Msg(_Role.assistant, m['answer'] as String),
-        ],
-      ],
-    );
-
-    if (!mounted) return;
-    setState(() {
-      _loadingHistory = false;
-      _messages.addAll(res.data ?? []);
-    });
-    _scrollToEnd();
+    _ownsController = widget.controller == null;
+    _c = widget.controller ??
+        ChatController(
+          projectId: widget.projectId,
+          chunkId: widget.chunkId,
+          contextText: widget.contextText,
+        );
+    _c.addListener(_onChanged);
+    if (_ownsController) _c.ensureLoaded(); // the tab's controller loads when the tab opens
   }
 
   @override
   void dispose() {
+    _c.removeListener(_onChanged);
+    if (_ownsController) _c.dispose();
     _controller.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
-  // ------------------------------------------------------------------ send
-  Future<void> _send() async {
-    final text = _controller.text.trim();
-    if (text.isEmpty || _sending || _loadingHistory) return;
-
-    setState(() {
-      _messages.add(_Msg(_Role.user, text));
-      _sending = true;
-      _controller.clear();
-    });
-    _scrollToEnd();
-
-    final res = await ApiHelper.post<String>(
-      '/chat/chat',
-      body: {
-        'project_id': widget.projectId,
-        'chunk_id': widget.chunkId,
-        'mode': _mode.name,
-        'message': text,
-        if (_hasContext) 'context': widget.contextText,
-      },
-      parser: _extractReply,
-    );
-
-    if (!mounted) return;
-
-    setState(() {
-      _sending = false;
-      if (res.isSuccess && (res.data ?? '').isNotEmpty) {
-        _messages.add(_Msg(_Role.assistant, res.data!));
-      } else {
-        _messages.add(_Msg(
-          _Role.assistant,
-          res.error ?? 'Something went wrong. Please try again.',
-          isError: true,
-        ));
-      }
-    });
-    _scrollToEnd();
+  void _onChanged() {
+    if (_c.messages.length != _lastCount || _c.sending != _lastSending) {
+      _lastCount = _c.messages.length;
+      _lastSending = _c.sending;
+      _scrollToEnd();
+    }
   }
 
-  /// Pulls the assistant text out of whatever the backend returns.
-  static String _extractReply(dynamic json) {
-    if (json is Map) {
-      for (final k in ['reply', 'response', 'answer', 'message', 'content']) {
-        final v = json[k];
-        if (v is String && v.isNotEmpty) return v;
-      }
-      final data = json['data'];
-      if (data != null) return _extractReply(data);
-    }
-    return json is String ? json : '';
+  void _send() {
+    final text = _controller.text.trim();
+    if (text.isEmpty || _c.sending || _c.loadingChat) return;
+    _controller.clear();
+    _c.send(text);
   }
 
   void _scrollToEnd() {
@@ -164,19 +96,22 @@ class _ChatScreenState extends State<ChatScreen> {
   // ----------------------------------------------------------------- build
   @override
   Widget build(BuildContext context) {
-    final body = Column(
-      children: [
-        if (_hasContext) _contextBanner(),
-        Expanded(
-          child: _loadingHistory
-              ? const Center(child: CircularProgressIndicator())
-              : _messages.isEmpty
-                  ? _emptyState()
-                  : _messageList(),
-        ),
-        _inputBar(),
-        const SizedBox(height: 12),
-      ],
+    final body = AnimatedBuilder(
+      animation: _c,
+      builder: (context, _) => Column(
+        children: [
+          if (_hasContext) _contextBanner(),
+          Expanded(
+            child: _c.loadingChat
+                ? const Center(child: CircularProgressIndicator())
+                : _c.messages.isEmpty
+                    ? _emptyState()
+                    : _messageList(),
+          ),
+          _inputBar(),
+          const SizedBox(height: 12),
+        ],
+      ),
     );
 
     if (!widget.asPage) return body;
@@ -187,24 +122,39 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  /// Replaces the old Instant / Expert / Vision tabs.
   Widget _emptyState() {
+    final name = _c.username;
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 24),
       children: [
         SizedBox(height: widget.asPage ? 60 : 120),
         Center(
-          child: Text(
-            '✨ Start chatting with ${_titles[_mode]}',
-            style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w700),
+          child: Container(
+            width: 64,
+            height: 64,
+            decoration: const BoxDecoration(
+              color: AppColors.accentDim,
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(Icons.auto_awesome_rounded,
+                color: AppColors.accent, size: 30),
           ),
         ),
-        const SizedBox(height: 18),
-        _modeSelector(),
-        const SizedBox(height: 14),
+        const SizedBox(height: 22),
         Center(
           child: Text(
-            _subtitles[_mode]!,
-            style: const TextStyle(color: AppColors.textSecondary),
+            name == null ? 'Hello 👋' : 'Hello, $name 👋',
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700),
+          ),
+        ),
+        const SizedBox(height: 10),
+        const Center(
+          child: Text(
+            'What would you like to learn today?',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: AppColors.textSecondary, fontSize: 15),
           ),
         ),
       ],
@@ -212,26 +162,20 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _messageList() {
+    final messages = _c.messages;
     return ListView.builder(
       controller: _scroll,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-      itemCount: _messages.length + 1 + (_sending ? 1 : 0),
+      itemCount: messages.length + (_c.sending ? 1 : 0),
       itemBuilder: (_, i) {
-        if (i == 0) {
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 16),
-            child: _modeSelector(),
-          );
-        }
-        final msgIndex = i - 1;
-        if (msgIndex >= _messages.length) return _typingBubble();
-        return _bubble(_messages[msgIndex]);
+        if (i >= messages.length) return _typingBubble();
+        return _bubble(messages[i]);
       },
     );
   }
 
-  Widget _bubble(_Msg m) {
-    final isUser = m.role == _Role.user;
+  Widget _bubble(ChatMsg m) {
+    final isUser = m.role == ChatRole.user;
     final bg = m.isError
         ? Colors.redAccent.withOpacity(0.15)
         : isUser
@@ -308,105 +252,258 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // ---------------------------------------------------------- mode selector
-  Widget _modeSelector() {
-    Widget chip(_ChatMode mode, IconData icon) {
-      final selected = _mode == mode;
-      return GestureDetector(
-        onTap: () => setState(() => _mode = mode),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-          decoration: BoxDecoration(
-            color: selected ? AppColors.accentDim : Colors.transparent,
-            borderRadius: BorderRadius.circular(24),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon,
-                  size: 18,
-                  color:
-                      selected ? AppColors.accent : AppColors.textSecondary),
-              const SizedBox(width: 8),
-              Text(
-                _titles[mode]!,
-                style: TextStyle(
-                  color: selected ? AppColors.accent : AppColors.textSecondary,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return Container(
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(30),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-        children: [
-          chip(_ChatMode.instant, Icons.bolt),
-          chip(_ChatMode.expert, Icons.shield_outlined),
-          chip(_ChatMode.vision, Icons.image_outlined),
-        ],
-      ),
-    );
-  }
-
   // -------------------------------------------------------------- input bar
+    // -------------------------------------------------------------- input bar
   Widget _inputBar() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 6, 6, 6),
+        padding: const EdgeInsets.fromLTRB(16, 8, 6, 6),
         decoration: BoxDecoration(
           color: AppColors.surface,
-          borderRadius: BorderRadius.circular(28),
+          borderRadius: BorderRadius.circular(24),
         ),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: TextField(
-                controller: _controller,
-                minLines: 1,
-                maxLines: 4,
-                textInputAction: TextInputAction.send,
-                onSubmitted: (_) => _send(),
-                decoration: const InputDecoration(
-                  hintText: 'Type a message or hold to speak',
-                  border: InputBorder.none,
-                  filled: false,
-                  contentPadding: EdgeInsets.zero,
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            ValueListenableBuilder<TextEditingValue>(
-              valueListenable: _controller,
-              builder: (_, value, __) {
-                final canSend = value.text.trim().isNotEmpty &&
-                    !_sending &&
-                    !_loadingHistory;
-                return IconButton.filled(
-                  onPressed: canSend ? _send : null,
-                  style: IconButton.styleFrom(
-                    backgroundColor: AppColors.accent,
-                    foregroundColor: Colors.black,
-                    disabledBackgroundColor: AppColors.accentDim,
+            // the reader is locked to its own project, so only the chat tab gets the picker
+            if (!_c.locked) _projectChip(),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _controller,
+                    minLines: 1,
+                    maxLines: 4,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _send(),
+                    decoration: const InputDecoration(
+                      hintText: 'Type a message or hold to speak',
+                      border: InputBorder.none,
+                      filled: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
                   ),
-                  icon: const Icon(Icons.arrow_upward_rounded),
-                );
-              },
+                ),
+                const SizedBox(width: 6),
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _controller,
+                  builder: (_, value, __) {
+                    final canSend = value.text.trim().isNotEmpty &&
+                        !_c.sending &&
+                        !_c.loadingChat;
+                    return IconButton.filled(
+                      onPressed: canSend ? _send : null,
+                      style: IconButton.styleFrom(
+                        backgroundColor: AppColors.accent,
+                        foregroundColor: Colors.black,
+                        disabledBackgroundColor: AppColors.accentDim,
+                      ),
+                      icon: const Icon(Icons.arrow_upward_rounded),
+                    );
+                  },
+                ),
+              ],
             ),
           ],
         ),
       ),
+    );
+  }
+
+  /// "/Project title" inside the input. Tap it to choose another project.
+  /// With no project loaded it shows "/default_project" in the app's main color.
+  Widget _projectChip() {
+    final project = _c.selectedProject;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: _openProjectPicker,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    const TextSpan(
+                      text: '/',
+                      style: TextStyle(
+                          color: AppColors.accent, fontWeight: FontWeight.w700),
+                    ),
+                    TextSpan(
+                      text: project?.title ?? 'default_project',
+                      style: TextStyle(
+                        color: project == null
+                            ? AppColors.accent
+                            : AppColors.textPrimary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 14),
+              ),
+            ),
+            const SizedBox(width: 4),
+            const Icon(Icons.unfold_more_rounded,
+                size: 16, color: AppColors.textSecondary),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openProjectPicker() async {
+    FocusScope.of(context).unfocus();
+    final picked = await showModalBottomSheet<Project>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _ProjectPicker(controller: _c),
+    );
+    if (picked != null) _c.selectProject(picked);
+  }
+}
+
+/// Bottom sheet listing the user's projects.
+class _ProjectPicker extends StatelessWidget {
+  const _ProjectPicker({required this.controller});
+
+  final ChatController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.6,
+        ),
+        child: AnimatedBuilder(
+          animation: controller,
+          builder: (context, _) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  margin: const EdgeInsets.only(top: 10, bottom: 14),
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AppColors.divider,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 20),
+                child: Text(
+                  'Choose a project',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 4, 20, 10),
+                child: Text(
+                  'The AI answers using this project.',
+                  style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+                ),
+              ),
+              Flexible(child: _list(context)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _list(BuildContext context) {
+    if (controller.loadingProjects) {
+      return const Padding(
+        padding: EdgeInsets.all(32),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    if (controller.projects.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              controller.projectsError ??
+                  'No projects yet. Upload a PDF to get started.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.textSecondary),
+            ),
+            if (controller.projectsError != null)
+              TextButton(
+                onPressed: controller.loadProjects,
+                child: const Text('Try again'),
+              ),
+          ],
+        ),
+      );
+    }
+
+    return ListView.builder(
+      shrinkWrap: true,
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 16),
+      itemCount: controller.projects.length,
+      itemBuilder: (context, i) {
+        final p = controller.projects[i];
+        final selected = p.id == controller.selectedProject?.id;
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Material(
+            color: selected ? AppColors.accentDim : Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+            child: ListTile(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+              leading: Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceLight,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.menu_book_outlined,
+                    size: 20, color: AppColors.accent),
+              ),
+              title: Text(
+                p.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+              subtitle: p.dateLabel.isEmpty
+                  ? null
+                  : Text(
+                      p.dateLabel,
+                      style: const TextStyle(
+                          color: AppColors.textSecondary, fontSize: 12),
+                    ),
+              trailing: selected
+                  ? const Icon(Icons.check_circle_rounded,
+                      color: AppColors.accent)
+                  : null,
+              onTap: () => Navigator.of(context).pop(p),
+            ),
+          ),
+        );
+      },
     );
   }
 }

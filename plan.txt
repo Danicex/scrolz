@@ -1,14 +1,13 @@
 
 
 ------------------------------
-
-Activities -- done but not tested: projects/quiz/last read/last watched/last listen:  podcast or audio
-activity_type: 
-body: text concat: {you watched activity_type}
-
 Ai chat -- done but not tested
 Podcast -- done but not tested
-Settings -- 
+modularize every thing ----- not done
+create 3 video templates / make video show the right visuals. 
+use docker to build project / store in docker hub / make new request spin up docker on vasr.ai stor result in ur db and r2
+
+Settings --     
 Billing -- 
 
 
