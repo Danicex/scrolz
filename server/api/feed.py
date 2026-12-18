@@ -32,15 +32,24 @@ def to_items(rows):
     ]
 
 
+SEEN_TTL = 60 * 60 * 24  # forget what a user has seen after a day
+
 @router.get("/shuffle")
 def render_feed(session: SessionDep, user_id: CurrentUser):
     key = f"feed:seen:{user_id}"
     seen = [int(i) for i in redis_client.smembers(key)]
-    rows = session.exec(
-        video_query().where(Chunk.id.not_in(seen)).order_by(func.random()).limit(10)
-    ).all()
+
+    base = video_query().order_by(func.random()).limit(10)
+    rows = session.exec(base.where(Chunk.id.not_in(seen)) if seen else base).all()
+
+    # user has seen everything: start over instead of returning an empty feed
+    if not rows and seen:
+        redis_client.delete(key)
+        rows = session.exec(base).all()
+
     if rows:
         redis_client.sadd(key, *[c.id for c, _, _ in rows])
+        redis_client.expire(key, SEEN_TTL)
     return {"items": to_items(rows)}
 
 
