@@ -7,10 +7,10 @@ TEMPLATE = {
     "regions": {
         "main": {"x": 0, "y": 0, "w": 1, "h": 0.6735},
         "caption": {
-            "x": 0, "y": 0.6735, "w": 1, "h": 0.0877,
-            "bg": "#C8D0DA", "color": "#000000", "stroke": "#000000",
-            "max_font": 60, "valign": "middle",
-        },
+    "x": 0, "y": 0.6735, "w": 1, "h": 0.0877,
+    "bg": "#000000", "color": "#FFFFFF", "stroke": "#000000",
+    "max_font": 60, "valign": "middle",
+},
         "second": {"x": 0, "y": 0.7612, "w": 1, "h": 0.2388},
     },
 }

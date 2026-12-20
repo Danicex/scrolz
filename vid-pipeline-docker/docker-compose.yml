@@ -1,0 +1,17 @@
+# Local testing only (Vast.ai runs the image itself):  docker compose up --build
+services:
+  worker:
+    build: .
+    ports: ["8000:8000"]
+    env_file: .env
+    volumes:
+      - worker-data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+volumes:
+  worker-data:

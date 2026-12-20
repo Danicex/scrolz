@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+pydantic
+python-dotenv
+requests
+boto3
+openai
+openai-whisper
+pillow
+numpy
+kokoro-onnx
+soundfile
+brotli>=1.2.0

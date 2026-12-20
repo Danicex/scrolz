@@ -1,31 +1,27 @@
-import itertools
-import json
 import logging
 import os
 import random
-import re
 import subprocess
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 from PIL import Image, ImageDraw
-from sqlmodel import Session, select
 
-from config import BG_SOUND_DIR, IMAGES_DIR, OUTPUT_VIDEO_DIR, VIDEO_ASSET
+from config import BG_SOUND_DIR, SECOND_VIDEOS_DIR
 from create_video.beats import make_beats
 from create_video.generate_caption import render_caption
 from create_video.get_visuals import get_visuals
 from create_video.video_templates import get_template
-from database import engine
-from model import Chunk, Project
-from utils.progress import no_progress
-from crud import update_chunk_vid_path
+
 log = logging.getLogger(__name__)
+
+
+def no_progress(*args, **kwargs):
+    """Default progress callback: does nothing."""
+    return None
 
 STAGE = "creating_video"
 HERE = os.path.dirname(os.path.abspath(__file__))
-SECOND_DIR = os.path.join(HERE, "second_videos")  # clips for a template's "second" region
+SECOND_DIR = SECOND_VIDEOS_DIR  # clips for a template's "second" region
 DEFAULT_TMPL = "vt_a"  # used when a chunk has no "video_tmpl"
 BG_VOLUME = 0.12
 FPS = 24
@@ -48,18 +44,6 @@ def even(n):
 
 
 # ---------- assets ----------
-def pdf_images(project_name):
-    """Fallback when no stock visuals: the pictures taken out of the PDF (or its cover)."""
-    prefix = f"{project_name}_"
-    files = sorted(
-        os.path.join(IMAGES_DIR, f)
-        for f in os.listdir(IMAGES_DIR)
-        if f.startswith(prefix) and f.lower().endswith(IMAGE_EXT)
-    )
-    embedded = [f for f in files if not f.endswith("_cover.png")]
-    return embedded or files
-
-
 def bg_tracks():
     return [
         os.path.join(BG_SOUND_DIR, f)
@@ -299,9 +283,11 @@ def merge_chunk(tmpl, regions, main, captions, second, voice, bg, duration, out,
 
 
 # ---------- one chunk ----------
-def build_chunk(key, chunk, project_name, playlist, tmp, progress=no_progress, idx=1, total=1, out_path=None):
+def build_chunk(key, chunk, project_name, playlist, tmp, progress=no_progress, idx=1, total=1, out_path=None,
+                fallback_images=None):
     """Makes the video of ONE chunk. Written to `out_path` (or to the temp dir when not given).
-    chunk = {"text", "audio", "video_tmpl" (optional), "words" (optional word timestamps from your TTS)}"""
+    chunk = {"text", "audio", "video_tmpl" (optional), "theme" (optional, create_video/theme.py),
+             "words" (optional word timestamps from your TTS)}"""
     def step(frac, label, msg="", **kw):  # frac = 0..1 of this chunk
         progress(STAGE, label, chunk=idx, total=total, msg=msg or key,
                  fraction=FINAL_SHARE * (idx - 1 + frac) / total, **kw)
@@ -327,11 +313,12 @@ def build_chunk(key, chunk, project_name, playlist, tmp, progress=no_progress, i
     step(0.1, "visuals", f"{len(beats)} beats")
     found = {}
     try:
-        found = get_visuals(beats, asset_name, "vertical" if mh > mw else "horizontal")
+        found = get_visuals(beats, asset_name, "vertical" if mh > mw else "horizontal",
+                            theme=chunk.get("theme"), context=chunk.get("text", ""))
     except Exception as e:
         log.exception("get_visuals failed for %s", asset_name)
         step(0.1, "visuals", f"stock visuals failed ({type(e).__name__}: {e})")
-    assets = fill_missing(beats, found, pdf_images(project_name))
+    assets = fill_missing(beats, found, fallback_images or [])
     step(0.2, "visuals", f"stock visuals for {len(found)}/{len(beats)} beats")
 
     step(0.25, "composing", f"template {tmpl_name} ({w}x{h}), {duration:.0f}s")
@@ -363,127 +350,3 @@ def build_chunk(key, chunk, project_name, playlist, tmp, progress=no_progress, i
     )
     os.replace(part, out)
     return out, (w, h)
-
-
-# ---------- everything ----------
-def compile_video(json_path, project_id:int, progress=None):
-    progress = progress or no_progress
-    project_name = os.path.splitext(os.path.basename(json_path))[0]
-    progress(STAGE, "loading", msg=json_path, fraction=0.0)
-
-    with open(json_path, encoding="utf-8") as f:
-        data = json.load(f)
-    if not data:
-        raise ValueError("The json has no chunks, nothing to make a video from.")
-
-    # shuffle the background tracks (from create_video/bg_sound/) and go through them in that order
-    tracks = bg_tracks()
-    random.shuffle(tracks)
-    playlist = itertools.cycle(tracks) if tracks else None
-
-    # one video per chunk: <OUTPUT_VIDEO_DIR>/<project>/<chunk key>.mp4
-    out_dir = os.path.join(OUTPUT_VIDEO_DIR, project_name)
-    os.makedirs(out_dir, exist_ok=True)
-    total = len(data)
-
-    videos, sizes, failed = {}, [], {}
-    with tempfile.TemporaryDirectory(prefix="video_") as tmp:
-        for i, (key, chunk) in enumerate(data.items(), start=1):
-            safe_key = re.sub(r"[^\w.-]+", "_", str(key))
-            target = os.path.join(out_dir, f"{safe_key}.mp4")
-            try:
-                path, size = build_chunk(
-                    key, chunk, chunk.get("project_name") or project_name, playlist, tmp, progress, i,
-                    total, out_path=target,
-                )
-            except Exception as e:  # one bad chunk must not throw away the videos already made
-                log.exception("chunk %s failed", key)
-                failed[key] = f"{type(e).__name__}: {e}"
-                progress(STAGE, "failed", chunk=i, total=total, msg=f"chunk {key} failed: {failed[key]}",
-                         fraction=FINAL_SHARE * i / total)
-                continue
-            videos[key] = path
-            
-            sizes.append(size)
-            progress(STAGE, "chunk_done", chunk=i, total=total, msg=f"{key} -> {path}",
-                     fraction=FINAL_SHARE * i / total)
-
-        if not videos:
-            raise RuntimeError(f"No chunk video could be made: {failed}")
-
-        combined = None
-        if COMBINE_ALL:
-            combined = os.path.join(OUTPUT_VIDEO_DIR, f"{project_name}.mp4")
-            files = list(videos.values())
-            progress(STAGE, "rendering", msg=f"joining {len(files)} chunk(s) -> {combined}", fraction=FINAL_SHARE)
-
-            if len(set(sizes)) > 1:  # templates differ in size: fit every chunk on the biggest frame
-                bw, bh = max(s[0] for s in sizes), max(s[1] for s in sizes)
-                fitted = []
-                for n, path in enumerate(files):
-                    dst = os.path.join(tmp, f"fit{n}.mp4")
-                    ffmpeg([
-                        "-i", path,
-                        "-vf", f"scale={bw}:{bh}:force_original_aspect_ratio=decrease,"
-                               f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p",
-                        "-c:v", "libx264", "-preset", FINAL_PRESET, "-crf", "21", "-r", FPS, "-c:a", "copy", dst,
-                    ])
-                    fitted.append(dst)
-                files = fitted
-
-            list_path = os.path.join(tmp, "chunks.txt")
-            write_concat_list(files, list_path)
-            ffmpeg(["-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", "-movflags", "+faststart", combined])
-
-    progress(STAGE, "rendering", msg=f"done: {len(videos)} video(s) in {out_dir}", fraction=1.0)
-
-    with Session(engine) as session:
-        db_result = update_chunk_video_url(project_id, project_name, session)
-
-    return {
-        "dir": out_dir,
-        "videos": videos,
-        "combined": combined,
-        "failed": failed,
-        "status": not failed,
-        "db": db_result,
-    }
-
-
-VIDEO_URL_PREFIX = "/videos"
-
-def safe_name(key) -> str:
-    return re.sub(r"[^\w.-]+", "_", str(key))
-
-
-def update_chunk_video_url(project_id: int, project_name: str, session: Session) -> dict:
-    project = session.get(Project, project_id)
-    if not project:
-        raise ValueError(f"Project {project_id} not found")
-
-    video_dir = Path(OUTPUT_VIDEO_DIR) / safe_name(project_name)
-    # ...rest of the function stays the same
-    
-    if not video_dir.is_dir():
-        raise FileNotFoundError(f"Video directory not found: {video_dir}")
-
-    chunks = session.exec(select(Chunk).where(Chunk.project_id == project.id)).all()
-    updated, missing = [], []
-
-    for chunk in chunks:
-        filename = f"{safe_name(chunk.key)}.mp4"
-        file_path = video_dir / filename
-
-        if not file_path.is_file():
-            missing.append(chunk.key)
-            continue
-
-        # Removed duplicate project_name and used POSIX format for URLs
-        chunk.video_url = file_path.as_posix()
-        session.add(chunk)
-        updated.append(chunk.key)
-
-    # Save the changes to the database
-    session.commit()
-
-    return {"updated": updated, "missing": missing}

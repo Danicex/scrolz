@@ -1,0 +1,13 @@
+{
+  "job_id": "demo-001",
+  "project_id": 1,
+  "chunks": {
+    "chunk_1": {"text": "Photosynthesis is how plants turn sunlight, water and carbon dioxide into sugar and oxygen. It happens inside the chloroplasts of leaf cells.", "video_url": null, "audio_url": null, "quiz": null, "summary": null, "podcast_url": null},
+    "chunk_2": {"text": "The light reactions capture energy from the sun. The Calvin cycle then uses that energy to build glucose from carbon dioxide.", "video_url": null, "audio_url": null, "quiz": null, "summary": null, "podcast_url": null}
+  },
+  "actions": {"summary": true, "quiz": true, "tts": true, "video": true, "podcast": false},
+  "options": {"voice": "voice_1", "video_tmpl": "vt_a"},
+  "callback_url": "https://your-backend.example.com/jobs/demo-001/done"
+}
+
+

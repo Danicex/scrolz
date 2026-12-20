@@ -9,7 +9,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
-from config import CAPTION_FONT, WHISPER_MODEL
+from config import CAPTION_FONT, VOICE_MODELS_DIR, WHISPER_MODEL
 
 log = logging.getLogger(__name__)
 
@@ -18,7 +18,8 @@ log = logging.getLogger(__name__)
 def get_whisper():
     import whisper  # imported here: it pulls in torch, so only the worker pays for it
 
-    return whisper.load_model(WHISPER_MODEL)  # loaded once, not for every chunk
+    # weights are cached in voice_models/ (mount it as a volume so they download only once)
+    return whisper.load_model(WHISPER_MODEL, download_root=VOICE_MODELS_DIR)
 
 
 def transcribe_words(audio_path):
@@ -63,7 +64,7 @@ def render_caption(text, w, h, style):
     while True:
         font = _font(size)
         lines = wrap_text(text, font, box_w)
-        stroke = max(1, size // 16)
+        stroke = 0
         line_h = int(size * 1.2)
         if len(lines) * line_h <= box_h or size <= style["min_font"]:
             break
