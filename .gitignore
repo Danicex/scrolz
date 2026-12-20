@@ -64,7 +64,10 @@ server/video_assets/*
 !server/video_assets/.gitkeep
 server/json/*
 !server/json/.gitkeep
-
+vid-pipeline-docker/.env
+vid-pipeline-docker/caption_font/DejaVuSans-Bold.ttf
+vid-pipeline-docker/caption_font/Urbanist-Black.ttf
+vid-pipeline-docker/.env
 # Logs & Scratch files
 *.log
 npm-debug.log*
