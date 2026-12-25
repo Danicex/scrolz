@@ -41,6 +41,7 @@ dependencies:
   file_picker: ^10.0.0
   shared_preferences: ^2.2.0
   just_audio_background: ^0.0.1-beta.17
+  purchases_flutter: ^12.6.1
 
 dev_dependencies:
   flutter_test:

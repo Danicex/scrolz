@@ -9,40 +9,38 @@ def now():
     return datetime.now(timezone.utc)
 
 
-
-
 class VoiceOption(str, Enum):
     VOICE_1 = "voice_1"
     VOICE_2 = "voice_2"
     VOICE_3 = "voice_3"
-    VOICE_4 = "voice_4"
-    VOICE_5 = "voice_5"
+    # VOICE_4 = "voice_4"
+    # VOICE_5 = "voice_5"
 
 
 class BgSoundOption(str, Enum):
     SOUND_1 = "sound_1"
     SOUND_2 = "sound_2"
     SOUND_3 = "sound_3"
-    SOUND_4 = "sound_4"
-    SOUND_5 = "sound_5"
+    # SOUND_4 = "sound_4"
+    # SOUND_5 = "sound_5"
 
 
 class CaptionFontOption(str, Enum):
     FONT_1 = "font_1"
     FONT_2 = "font_2"
     FONT_3 = "font_3"
-    FONT_4 = "font_4"
-    FONT_5 = "font_5"
+    # FONT_4 = "font_4"
+    # FONT_5 = "font_5"
 
 
 class CaptionColorOption(str, Enum):
     COLOR_1 = "color_1"
     COLOR_2 = "color_2"
     COLOR_3 = "color_3"
-    COLOR_4 = "color_4"
-    COLOR_5 = "color_5"
-    COLOR_6 = "color_6"
-    COLOR_7 = "color_7"
+    # COLOR_4 = "color_4"
+    # COLOR_5 = "color_5"
+    # COLOR_6 = "color_6"
+    # COLOR_7 = "color_7"
 
 
 class VideoTemplateOption(str, Enum):
@@ -171,6 +169,7 @@ class Chunk(SQLModel, table=True):
     quiz: List[dict] = Field(default_factory=list, sa_column=Column(JSON))
     project_name: Optional[str] = None  
     video_url: Optional[str] = None
+    podcast: Optional[str] = None  # r2://... link of the two-voice podcast (worker's podcast_url)
     project: Optional[Project] = Relationship(back_populates="chunks")
     
 

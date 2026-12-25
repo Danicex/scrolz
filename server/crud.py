@@ -92,6 +92,18 @@ def set_video_path(session: Session, project_id: int, video_path: str):
     return project
 
 
+def set_cover(session: Session, project_id: int, cover: str):
+    project = session.get(Project, project_id)
+    if not project:
+        return None
+    project.cover = cover
+    project.updated_at = now()
+    session.add(project)
+    session.commit()
+    session.refresh(project)
+    return project
+
+
 def delete_project(session: Session, project_id: int, remove_files: bool = True):
     project = session.get(Project, project_id)
     if not project:
@@ -105,7 +117,7 @@ def delete_project(session: Session, project_id: int, remove_files: bool = True)
     session.delete(project)
     session.commit()
 
-    if remove_files and os.path.exists(json_path):
+    if remove_files and json_path and os.path.exists(json_path):
         os.remove(json_path)
     return True
 
@@ -131,6 +143,7 @@ def insert_chunks(session: Session, project_id: int, chunks: dict) -> int:
                 text=chunk.get("text", ""),
                 summarized_text=chunk.get("summarized_text"),
                 audio=chunk.get("audio"),
+                podcast=chunk.get("podcast"),
                 quiz=chunk.get("quiz", []),
                 project_name=chunk.get("project_name"),
             )
@@ -139,6 +152,55 @@ def insert_chunks(session: Session, project_id: int, chunks: dict) -> int:
 
     session.commit()
     return count
+
+# the video worker's names -> the database columns
+WORKER_FIELDS = {
+    "summary": "summarized_text",
+    "audio_url": "audio",
+    "video_url": "video_url",
+    "podcast_url": "podcast",
+    "quiz": "quiz",
+}
+
+
+def has_content(chunks: dict) -> bool:
+    """True when the worker produced at least one result (summary, quiz, audio, video or podcast) for any chunk."""
+    return any(c.get(field) for c in chunks.values() if isinstance(c, dict) for field in WORKER_FIELDS)
+
+
+def _chunk_number(key: str, fallback: int) -> int:
+    tail = key.rsplit("_", 1)[-1]
+    return int(tail) if key.startswith("chunk_") and tail.isdigit() else fallback
+
+
+def save_worker_result(session: Session, project_id: int, chunks: dict, project_name: Optional[str] = None) -> int:
+    """Write what the worker sent back into the chunks table: one row per chunk, created or updated.
+
+    chunks = {"chunk_1": {"text", "summary", "quiz", "audio_url", "video_url", "podcast_url"}, ...}
+    Safe to call twice with the same data (the worker retries when it does not hear back).
+    A field that is null in the payload never wipes a value that is already stored.
+    Returns the number of chunks written."""
+    existing = {c.key: c for c in session.exec(select(Chunk).where(Chunk.project_id == project_id)).all()}
+
+    for position, (key, data) in enumerate(chunks.items(), start=1):
+        if not isinstance(data, dict):
+            continue
+        row = existing.get(key)
+        if row is None:
+            row = Chunk(project_id=project_id, index=_chunk_number(key, position), key=key, text=data.get("text") or "")
+        elif data.get("text"):
+            row.text = data["text"]
+        for worker_field, column in WORKER_FIELDS.items():
+            value = data.get(worker_field)
+            if value:
+                setattr(row, column, value)
+        if project_name:
+            row.project_name = project_name
+        session.add(row)
+
+    session.commit()
+    return len(chunks)
+
 
 def get_project_chunks(session, project_id):
     return session.exec(select(Chunk).where(Chunk.project_id == project_id)).all()

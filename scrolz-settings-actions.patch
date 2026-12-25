@@ -1,0 +1,1468 @@
+diff --git a/frontend/env.json.example b/frontend/env.json.example
+new file mode 100644
+index 0000000..8988c82
+--- /dev/null
++++ b/frontend/env.json.example
+@@ -0,0 +1,19 @@
++{
++  "API_BASE_URL": "http://10.0.2.2:8000",
++
++  "DEMO_VOICE_1": "https://your-cdn/demos/voice_1.mp3",
++  "DEMO_VOICE_2": "", "DEMO_VOICE_3": "", "DEMO_VOICE_4": "", "DEMO_VOICE_5": "",
++
++  "DEMO_BG_SOUND_1": "https://your-cdn/demos/sound_1.mp3",
++  "DEMO_BG_SOUND_2": "", "DEMO_BG_SOUND_3": "", "DEMO_BG_SOUND_4": "", "DEMO_BG_SOUND_5": "",
++
++  "DEMO_CAPTION_FONT_1": "https://your-cdn/demos/font_1.png",
++  "DEMO_CAPTION_FONT_2": "", "DEMO_CAPTION_FONT_3": "", "DEMO_CAPTION_FONT_4": "", "DEMO_CAPTION_FONT_5": "",
++
++  "DEMO_CAPTION_COLOR_1": "https://your-cdn/demos/color_1.png",
++  "DEMO_CAPTION_COLOR_2": "", "DEMO_CAPTION_COLOR_3": "", "DEMO_CAPTION_COLOR_4": "",
++  "DEMO_CAPTION_COLOR_5": "", "DEMO_CAPTION_COLOR_6": "", "DEMO_CAPTION_COLOR_7": "",
++
++  "DEMO_TEMPLATE_1": "https://your-cdn/demos/tmplt_1.mp4",
++  "DEMO_TEMPLATE_2": "", "DEMO_TEMPLATE_3": ""
++}
+diff --git a/frontend/lib/core/config/demo_urls.dart b/frontend/lib/core/config/demo_urls.dart
+new file mode 100644
+index 0000000..52aa737
+--- /dev/null
++++ b/frontend/lib/core/config/demo_urls.dart
+@@ -0,0 +1,62 @@
++// lib/core/config/demo_urls.dart
++//
++// Demo links come from env, never hard-coded. Run / build with:
++//   flutter run --dart-define-from-file=env.json
++//   flutter build apk --dart-define-from-file=env.json
++//
++// frontend/env.json  (already in .gitignore):
++// {
++//   "API_BASE_URL": "http://10.0.2.2:8000",
++//   "DEMO_VOICE_1": "https://.../voice_1.mp3",          ... DEMO_VOICE_5
++//   "DEMO_BG_SOUND_1": "https://.../sound_1.mp3",       ... DEMO_BG_SOUND_5
++//   "DEMO_CAPTION_FONT_1": "https://.../font_1.png",    ... DEMO_CAPTION_FONT_5
++//   "DEMO_CAPTION_COLOR_1": "https://.../color_1.png",  ... DEMO_CAPTION_COLOR_7
++//   "DEMO_TEMPLATE_1": "https://.../tmplt_1.mp4",       ... DEMO_TEMPLATE_3
++// }
++//
++// String.fromEnvironment only works with literal keys, so every key is written out.
++// Map keys are the exact enum values the backend stores (model.py).
++abstract class DemoUrls {
++  // ---- audio
++  static const Map<String, String> voice = {
++    'voice_1': String.fromEnvironment('DEMO_VOICE_1'),
++    'voice_2': String.fromEnvironment('DEMO_VOICE_2'),
++    'voice_3': String.fromEnvironment('DEMO_VOICE_3'),
++    'voice_4': String.fromEnvironment('DEMO_VOICE_4'),
++    'voice_5': String.fromEnvironment('DEMO_VOICE_5'),
++  };
++
++  static const Map<String, String> bgSound = {
++    'sound_1': String.fromEnvironment('DEMO_BG_SOUND_1'),
++    'sound_2': String.fromEnvironment('DEMO_BG_SOUND_2'),
++    'sound_3': String.fromEnvironment('DEMO_BG_SOUND_3'),
++    'sound_4': String.fromEnvironment('DEMO_BG_SOUND_4'),
++    'sound_5': String.fromEnvironment('DEMO_BG_SOUND_5'),
++  };
++
++  // ---- image
++  static const Map<String, String> captionFont = {
++    'font_1': String.fromEnvironment('DEMO_CAPTION_FONT_1'),
++    'font_2': String.fromEnvironment('DEMO_CAPTION_FONT_2'),
++    'font_3': String.fromEnvironment('DEMO_CAPTION_FONT_3'),
++    'font_4': String.fromEnvironment('DEMO_CAPTION_FONT_4'),
++    'font_5': String.fromEnvironment('DEMO_CAPTION_FONT_5'),
++  };
++
++  static const Map<String, String> captionColor = {
++    'color_1': String.fromEnvironment('DEMO_CAPTION_COLOR_1'),
++    'color_2': String.fromEnvironment('DEMO_CAPTION_COLOR_2'),
++    'color_3': String.fromEnvironment('DEMO_CAPTION_COLOR_3'),
++    'color_4': String.fromEnvironment('DEMO_CAPTION_COLOR_4'),
++    'color_5': String.fromEnvironment('DEMO_CAPTION_COLOR_5'),
++    'color_6': String.fromEnvironment('DEMO_CAPTION_COLOR_6'),
++    'color_7': String.fromEnvironment('DEMO_CAPTION_COLOR_7'),
++  };
++
++  // ---- video
++  static const Map<String, String> videoTemplate = {
++    'video_tmplt_1': String.fromEnvironment('DEMO_TEMPLATE_1'),
++    'video_tmplt_2': String.fromEnvironment('DEMO_TEMPLATE_2'),
++    'video_tmplt_3': String.fromEnvironment('DEMO_TEMPLATE_3'),
++  };
++}
+diff --git a/frontend/lib/models/user_models.dart b/frontend/lib/models/user_models.dart
+index 93822cb..ebde0e2 100644
+--- a/frontend/lib/models/user_models.dart
++++ b/frontend/lib/models/user_models.dart
+@@ -60,6 +60,8 @@ class UserProfile {
+ }
+ 
+ class UserSettings {
++  // RAW enum values exactly as the backend stores them ("voice_1", "video_tmplt_2", ...).
++  // Use prettify(...) only when showing them.
+   final String voice;
+   final String bgSound;
+   final String bgColor; // hex
+@@ -81,15 +83,26 @@ class UserSettings {
+   factory UserSettings.fromJson(dynamic json) {
+     final m = _unwrap(json, 'settings');
+     return UserSettings(
+-      voice: prettify(m['voice']),
+-      bgSound: prettify(m['bg_sound']),
++      voice: m['voice'] as String? ?? 'voice_1',
++      bgSound: m['bg_sound'] as String? ?? 'sound_1',
+       bgColor: m['bg_color'] as String? ?? '#000000',
+-      captionFont: prettify(m['caption_font']),
+-      captionColor: prettify(m['caption_color']),
++      captionFont: m['caption_font'] as String? ?? 'font_1',
++      captionColor: m['caption_color'] as String? ?? 'color_1',
+       captionSize: (m['caption_size'] as num?)?.toInt() ?? 16,
+-      videoTemplate: prettify(m['video_template']),
++      videoTemplate: m['video_template'] as String? ?? 'video_tmplt_1',
+     );
+   }
++
++  /// Same keys the backend PUT /settings expects.
++  Map<String, dynamic> toJson() => {
++        'voice': voice,
++        'bg_sound': bgSound,
++        'bg_color': bgColor,
++        'caption_font': captionFont,
++        'caption_color': captionColor,
++        'caption_size': captionSize,
++        'video_template': videoTemplate,
++      };
+ }
+ 
+ class UserBilling {
+diff --git a/frontend/lib/screens/profile/demo_picker_sheet.dart b/frontend/lib/screens/profile/demo_picker_sheet.dart
+new file mode 100644
+index 0000000..99dce2f
+--- /dev/null
++++ b/frontend/lib/screens/profile/demo_picker_sheet.dart
+@@ -0,0 +1,488 @@
++// lib/screens/profile/demo_picker_sheet.dart
++//
++// Bottom sheet that lists the options of one setting and renders each option's demo:
++//   DemoKind.audio  -> plays the url when the option is tapped  (voice, background sound)
++//   DemoKind.image  -> shows the picture                        (caption font / color)
++//   DemoKind.video  -> plays the clip, looping                  (video template)
++// Returns the chosen option value (e.g. "voice_2") or null when dismissed.
++import 'package:flutter/material.dart';
++import 'package:just_audio/just_audio.dart';
++import 'package:video_player/video_player.dart';
++
++import '../../core/theme/app_theme.dart';
++
++enum DemoKind { audio, image, video }
++
++class DemoOption {
++  const DemoOption({required this.value, required this.label, required this.demoUrl});
++
++  final String value; // what the backend stores, e.g. "voice_2"
++  final String label; // what the user sees, e.g. "Voice 2"
++  final String demoUrl; // from env (DemoUrls); may be empty
++}
++
++Future<String?> showDemoPicker(
++  BuildContext context, {
++  required String title,
++  required DemoKind kind,
++  required List<DemoOption> options,
++  required String selected,
++}) {
++  return showModalBottomSheet<String>(
++    context: context,
++    isScrollControlled: true,
++    backgroundColor: AppColors.surface,
++    showDragHandle: true,
++    shape: const RoundedRectangleBorder(
++      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
++    ),
++    builder: (_) => _DemoPickerSheet(
++      title: title,
++      kind: kind,
++      options: options,
++      selected: selected,
++    ),
++  );
++}
++
++class _DemoPickerSheet extends StatefulWidget {
++  const _DemoPickerSheet({
++    required this.title,
++    required this.kind,
++    required this.options,
++    required this.selected,
++  });
++
++  final String title;
++  final DemoKind kind;
++  final List<DemoOption> options;
++  final String selected;
++
++  @override
++  State<_DemoPickerSheet> createState() => _DemoPickerSheetState();
++}
++
++class _DemoPickerSheetState extends State<_DemoPickerSheet> {
++  late String _selected = widget.selected;
++
++  AudioPlayer? _audio;
++  VideoPlayerController? _video;
++  int _gen = 0; // bumped on every tap so a slow, older load cannot overwrite a newer one
++  bool _loading = false;
++  bool _playing = false;
++  String? _error;
++
++  DemoOption get _current => widget.options.firstWhere(
++        (o) => o.value == _selected,
++        orElse: () => widget.options.first,
++      );
++
++  @override
++  void initState() {
++    super.initState();
++    if (widget.kind == DemoKind.audio) {
++      _audio = AudioPlayer();
++      _audio!.playerStateStream.listen((s) {
++        if (!mounted) return;
++        final playing =
++            s.playing && s.processingState != ProcessingState.completed;
++        if (playing != _playing) setState(() => _playing = playing);
++      });
++    }
++  }
++
++  @override
++  void dispose() {
++    _gen++;
++    _audio?.dispose();
++    _video?.dispose();
++    super.dispose();
++  }
++
++  // ------------------------------------------------------------ selecting
++  void _select(DemoOption o) {
++    setState(() => _selected = o.value);
++    switch (widget.kind) {
++      case DemoKind.audio:
++        _playAudio(o.demoUrl);
++      case DemoKind.video:
++        _playVideo(o.demoUrl);
++      case DemoKind.image:
++        setState(() => _error = null);
++    }
++  }
++
++  Future<void> _playAudio(String url) async {
++    final gen = ++_gen;
++    final player = _audio!;
++    if (url.isEmpty) {
++      setState(() {
++        _loading = false;
++        _error = 'No demo available for this option.';
++      });
++      return;
++    }
++    setState(() {
++      _loading = true;
++      _error = null;
++    });
++    try {
++      await player.stop();
++      await player.setUrl(url);
++      if (gen != _gen || !mounted) return;
++      setState(() => _loading = false);
++      await player.play(); // completes when the demo ends
++    } catch (_) {
++      if (gen != _gen || !mounted) return;
++      setState(() {
++        _loading = false;
++        _error = 'Could not play this demo.';
++      });
++    }
++  }
++
++  Future<void> _playVideo(String url) async {
++    final gen = ++_gen;
++    final old = _video;
++    setState(() {
++      _video = null; // detach from the widget tree first...
++      _loading = url.isNotEmpty;
++      _error = url.isEmpty ? 'No demo available for this option.' : null;
++    });
++    // ...then dispose after the frame, so the VideoPlayer widget never sees a dead controller
++    WidgetsBinding.instance.addPostFrameCallback((_) => old?.dispose());
++    if (url.isEmpty) return;
++
++    final c = VideoPlayerController.networkUrl(Uri.parse(url));
++    try {
++      await c.initialize();
++      if (gen != _gen || !mounted) {
++        c.dispose();
++        return;
++      }
++      await c.setLooping(true);
++      await c.play();
++      setState(() {
++        _video = c;
++        _loading = false;
++      });
++    } catch (_) {
++      c.dispose();
++      if (gen != _gen || !mounted) return;
++      setState(() {
++        _loading = false;
++        _error = 'Could not play this demo.';
++      });
++    }
++  }
++
++  Future<void> _togglePlay() async {
++    if (widget.kind == DemoKind.audio) {
++      if (_playing) {
++        await _audio!.pause();
++      } else if (_audio!.processingState == ProcessingState.idle) {
++        await _playAudio(_current.demoUrl);
++      } else {
++        if (_audio!.processingState == ProcessingState.completed) {
++          await _audio!.seek(Duration.zero);
++        }
++        _audio!.play();
++      }
++    } else if (widget.kind == DemoKind.video) {
++      final c = _video;
++      if (c == null) {
++        await _playVideo(_current.demoUrl);
++      } else if (c.value.isPlaying) {
++        await c.pause();
++        if (mounted) setState(() {});
++      } else {
++        await c.play();
++        if (mounted) setState(() {});
++      }
++    }
++  }
++
++  // ------------------------------------------------------------------- UI
++  @override
++  Widget build(BuildContext context) {
++    final maxH = MediaQuery.of(context).size.height * 0.85;
++    return ConstrainedBox(
++      constraints: BoxConstraints(maxHeight: maxH),
++      child: SafeArea(
++        top: false,
++        child: Padding(
++          padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Text(widget.title,
++                  style: const TextStyle(
++                      fontSize: 20, fontWeight: FontWeight.w700)),
++              const SizedBox(height: 14),
++              _preview(),
++              const SizedBox(height: 14),
++              Flexible(
++                child: SingleChildScrollView(
++                  child: widget.kind == DemoKind.image
++                      ? _imageGrid()
++                      : _optionList(),
++                ),
++              ),
++              const SizedBox(height: 14),
++              SizedBox(
++                width: double.infinity,
++                height: 52,
++                child: FilledButton(
++                  onPressed: () => Navigator.of(context).pop(_selected),
++                  style: FilledButton.styleFrom(
++                    backgroundColor: AppColors.accent,
++                    foregroundColor: Colors.black,
++                    shape: RoundedRectangleBorder(
++                        borderRadius: BorderRadius.circular(26)),
++                    textStyle: const TextStyle(
++                        fontSize: 16, fontWeight: FontWeight.w700),
++                  ),
++                  child: Text('Use ${_current.label}'),
++                ),
++              ),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++
++  Widget _preview() {
++    final Widget child;
++    switch (widget.kind) {
++      case DemoKind.image:
++        child = _networkImage(_current.demoUrl, BoxFit.contain);
++      case DemoKind.audio:
++        child = _audioPreview();
++      case DemoKind.video:
++        child = _videoPreview();
++    }
++    return Container(
++      height: 200,
++      width: double.infinity,
++      clipBehavior: Clip.antiAlias,
++      decoration: BoxDecoration(
++        color: AppColors.surfaceLight,
++        borderRadius: BorderRadius.circular(18),
++      ),
++      child: child,
++    );
++  }
++
++  Widget _audioPreview() {
++    return Column(
++      mainAxisAlignment: MainAxisAlignment.center,
++      children: [
++        if (_loading)
++          const SizedBox(
++            width: 56,
++            height: 56,
++            child: Padding(
++              padding: EdgeInsets.all(14),
++              child: CircularProgressIndicator(
++                  strokeWidth: 3, color: AppColors.accent),
++            ),
++          )
++        else
++          IconButton.filled(
++            iconSize: 32,
++            style: IconButton.styleFrom(
++              backgroundColor: AppColors.accent,
++              foregroundColor: Colors.black,
++              fixedSize: const Size(56, 56),
++            ),
++            onPressed: _togglePlay,
++            icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
++          ),
++        const SizedBox(height: 12),
++        Text(_current.label,
++            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
++        const SizedBox(height: 4),
++        Text(
++          _error ?? (_playing ? 'Playing demo…' : 'Tap an option to hear it'),
++          style: TextStyle(
++              color: _error != null ? AppColors.accent : AppColors.textSecondary,
++              fontSize: 13),
++        ),
++      ],
++    );
++  }
++
++  Widget _videoPreview() {
++    final c = _video;
++    if (_loading) {
++      return const Center(
++          child: CircularProgressIndicator(color: AppColors.accent));
++    }
++    if (c == null) {
++      return Center(
++        child: Text(
++          _error ?? 'Tap an option to watch its demo',
++          style: TextStyle(
++              color: _error != null ? AppColors.accent : AppColors.textSecondary),
++        ),
++      );
++    }
++    return GestureDetector(
++      onTap: _togglePlay,
++      child: Stack(
++        alignment: Alignment.center,
++        children: [
++          FittedBox(
++            fit: BoxFit.contain,
++            child: SizedBox(
++              width: c.value.size.width,
++              height: c.value.size.height,
++              child: VideoPlayer(c),
++            ),
++          ),
++          if (!c.value.isPlaying)
++            const Icon(Icons.play_circle_fill,
++                size: 56, color: AppColors.accent),
++        ],
++      ),
++    );
++  }
++
++  Widget _networkImage(String url, BoxFit fit) {
++    if (url.isEmpty) {
++      return const Center(
++        child: Text('No demo available',
++            style: TextStyle(color: AppColors.textSecondary)),
++      );
++    }
++    return Image.network(
++      url,
++      fit: fit,
++      loadingBuilder: (_, child, progress) => progress == null
++          ? child
++          : const Center(
++              child: CircularProgressIndicator(color: AppColors.accent)),
++      errorBuilder: (_, __, ___) => const Center(
++        child: Icon(Icons.broken_image_outlined,
++            color: AppColors.textSecondary, size: 32),
++      ),
++    );
++  }
++
++  // ---------------------------------------------------------- option lists
++  Widget _optionList() {
++    return Column(
++      children: [
++        for (final o in widget.options)
++          _OptionTile(
++            label: o.label,
++            selected: o.value == _selected,
++            leading: widget.kind == DemoKind.audio
++                ? (o.value == _selected && _playing
++                    ? Icons.graphic_eq
++                    : Icons.volume_up_outlined)
++                : Icons.movie_outlined,
++            onTap: () => _select(o),
++          ),
++      ],
++    );
++  }
++
++  Widget _imageGrid() {
++    return GridView.count(
++      crossAxisCount: 3,
++      shrinkWrap: true,
++      physics: const NeverScrollableScrollPhysics(),
++      mainAxisSpacing: 10,
++      crossAxisSpacing: 10,
++      childAspectRatio: 1,
++      children: [
++        for (final o in widget.options)
++          GestureDetector(
++            onTap: () => _select(o),
++            child: Container(
++              clipBehavior: Clip.antiAlias,
++              decoration: BoxDecoration(
++                color: AppColors.surfaceLight,
++                borderRadius: BorderRadius.circular(14),
++                border: Border.all(
++                  color: o.value == _selected
++                      ? AppColors.accent
++                      : Colors.transparent,
++                  width: 2,
++                ),
++              ),
++              child: Stack(
++                fit: StackFit.expand,
++                children: [
++                  _networkImage(o.demoUrl, BoxFit.cover),
++                  Positioned(
++                    left: 0,
++                    right: 0,
++                    bottom: 0,
++                    child: Container(
++                      color: Colors.black54,
++                      padding: const EdgeInsets.symmetric(vertical: 3),
++                      child: Text(o.label,
++                          textAlign: TextAlign.center,
++                          style: const TextStyle(fontSize: 11)),
++                    ),
++                  ),
++                ],
++              ),
++            ),
++          ),
++      ],
++    );
++  }
++}
++
++class _OptionTile extends StatelessWidget {
++  const _OptionTile({
++    required this.label,
++    required this.selected,
++    required this.leading,
++    required this.onTap,
++  });
++
++  final String label;
++  final bool selected;
++  final IconData leading;
++  final VoidCallback onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    return Padding(
++      padding: const EdgeInsets.only(bottom: 8),
++      child: Material(
++        color: selected ? AppColors.accentDim : AppColors.surfaceLight,
++        borderRadius: BorderRadius.circular(14),
++        child: InkWell(
++          borderRadius: BorderRadius.circular(14),
++          onTap: onTap,
++          child: Padding(
++            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
++            child: Row(
++              children: [
++                Icon(leading,
++                    size: 22,
++                    color: selected ? AppColors.accent : AppColors.textSecondary),
++                const SizedBox(width: 14),
++                Expanded(
++                  child: Text(label,
++                      style: const TextStyle(
++                          fontSize: 15, fontWeight: FontWeight.w500)),
++                ),
++                if (selected)
++                  const Icon(Icons.check_circle,
++                      size: 22, color: AppColors.accent),
++              ],
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/frontend/lib/screens/profile/settings_screen.dart b/frontend/lib/screens/profile/settings_screen.dart
+index f316345..fc601d5 100644
+--- a/frontend/lib/screens/profile/settings_screen.dart
++++ b/frontend/lib/screens/profile/settings_screen.dart
+@@ -1,11 +1,32 @@
+ // lib/screens/profile/settings_screen.dart
+ import 'package:flutter/material.dart';
+ 
++import '../../core/config/demo_urls.dart';
+ import '../../core/theme/app_theme.dart';
+-import '../../models/user_models.dart';
+ import '../../core/utils/api_helper.dart';
++import '../../models/user_models.dart';
+ import '../../widgets/api_view.dart';
++import 'demo_picker_sheet.dart';
++
++// ---------------------------------------------------------------- options
++// value = enum value stored by the backend (model.py), url = demo link from env (DemoUrls).
++List<DemoOption> _opts(Map<String, String> urls) => [
++      for (final e in urls.entries)
++        DemoOption(value: e.key, label: prettify(e.key), demoUrl: e.value),
++    ];
++
++final _voiceOptions = _opts(DemoUrls.voice); //                audio
++final _bgSoundOptions = _opts(DemoUrls.bgSound); //            audio
++final _fontOptions = _opts(DemoUrls.captionFont); //           img
++final _colorOptions = _opts(DemoUrls.captionColor); //         img
++final _templateOptions = _opts(DemoUrls.videoTemplate); //     video
+ 
++const _bgPresets = [
++  '#000000', '#FFFFFF', '#272831', '#0C0C0B', '#1E3A8A', '#14532D',
++  '#7F1D1D', '#4C1D95', '#FED415', '#FDA014',
++];
++
++// ================================================================= screen
+ class SettingsScreen extends StatelessWidget {
+   const SettingsScreen({super.key});
+ 
+@@ -14,76 +35,442 @@ class SettingsScreen extends StatelessWidget {
+     return Scaffold(
+       appBar: AppBar(title: const Text('Settings')),
+       body: ApiView<UserSettings>(
+-        load: () => ApiHelper.get<UserSettings>('/user/settings',
+-            parser: UserSettings.fromJson),
+-        builder: (context, s) => ListView(
+-          physics: const AlwaysScrollableScrollPhysics(),
+-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
+-          children: [
+-            const SectionLabel('Video'),
+-            InfoCard(
+-              child: Column(
+-                children: [
+-                  _Row(Icons.record_voice_over_outlined, 'Voice', s.voice),
+-                  const _Divider(),
+-                  _Row(Icons.music_note_outlined, 'Background sound', s.bgSound),
+-                  const _Divider(),
+-                  _Row(
+-                    Icons.palette_outlined,
+-                    'Background color',
+-                    s.bgColor.toUpperCase(),
+-                    trailing: _Swatch(hex: s.bgColor),
++        load: () =>
++            ApiHelper.get<UserSettings>('/settings', parser: UserSettings.fromJson),
++        // ObjectKey: a pull-to-refresh builds a new form from the fresh server data
++        builder: (context, s) => _SettingsForm(key: ObjectKey(s), initial: s),
++      ),
++    );
++  }
++}
++
++class _SettingsForm extends StatefulWidget {
++  const _SettingsForm({super.key, required this.initial});
++
++  final UserSettings initial;
++
++  @override
++  State<_SettingsForm> createState() => _SettingsFormState();
++}
++
++class _SettingsFormState extends State<_SettingsForm> {
++  late UserSettings _saved = widget.initial; // what the server has
++  late Map<String, dynamic> _draft = _saved.toJson(); // what the user has picked
++  bool _saving = false;
++
++  /// Only the fields the user changed.
++  Map<String, dynamic> get _changes {
++    final base = _saved.toJson();
++    return {
++      for (final e in _draft.entries)
++        if (e.value != base[e.key]) e.key: e.value,
++    };
++  }
++
++  String _str(String key) => _draft[key] as String;
++
++  void _set(String key, dynamic value) => setState(() => _draft[key] = value);
++
++  // ------------------------------------------------------------- pickers
++  Future<void> _pickDemo({
++    required String key,
++    required String title,
++    required DemoKind kind,
++    required List<DemoOption> options,
++  }) async {
++    final v = await showDemoPicker(context,
++        title: title, kind: kind, options: options, selected: _str(key));
++    if (v != null) _set(key, v);
++  }
++
++  Future<void> _pickBgColor() async {
++    final v = await showModalBottomSheet<String>(
++      context: context,
++      isScrollControlled: true,
++      showDragHandle: true,
++      backgroundColor: AppColors.surface,
++      builder: (_) => _BgColorSheet(current: _str('bg_color')),
++    );
++    if (v != null) _set('bg_color', v);
++  }
++
++  Future<void> _pickSize() async {
++    final v = await showModalBottomSheet<int>(
++      context: context,
++      isScrollControlled: true,
++      showDragHandle: true,
++      backgroundColor: AppColors.surface,
++      builder: (_) => _SizeSheet(current: _draft['caption_size'] as int),
++    );
++    if (v != null) _set('caption_size', v);
++  }
++
++  // ---------------------------------------------------------------- save
++  Future<void> _save() async {
++    final changes = _changes;
++    if (changes.isEmpty || _saving) return;
++    setState(() => _saving = true);
++
++    final res = await ApiHelper.put<UserSettings>(
++      '/settings',
++      body: changes, // only what changed
++      context: context,
++      successMessage: 'Your settings were saved.',
++      parser: UserSettings.fromJson,
++    );
++
++    if (!mounted) return;
++    setState(() {
++      _saving = false;
++      if (res.isSuccess && res.data != null) {
++        _saved = res.data!;
++        _draft = _saved.toJson();
++      }
++    });
++  }
++
++  // ------------------------------------------------------------------ UI
++  @override
++  Widget build(BuildContext context) {
++    final dirty = _changes.isNotEmpty;
++
++    return Column(
++      children: [
++        Expanded(
++          child: ListView(
++            physics: const AlwaysScrollableScrollPhysics(),
++            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
++            children: [
++              const SectionLabel('Video'),
++              InfoCard(
++                child: Column(
++                  children: [
++                    _Row(
++                      Icons.record_voice_over_outlined,
++                      'Voice',
++                      prettify(_str('voice')),
++                      onTap: () => _pickDemo(
++                          key: 'voice',
++                          title: 'Choose a voice',
++                          kind: DemoKind.audio,
++                          options: _voiceOptions),
++                    ),
++                    const _Divider(),
++                    _Row(
++                      Icons.music_note_outlined,
++                      'Background sound',
++                      prettify(_str('bg_sound')),
++                      onTap: () => _pickDemo(
++                          key: 'bg_sound',
++                          title: 'Choose a background sound',
++                          kind: DemoKind.audio,
++                          options: _bgSoundOptions),
++                    ),
++                    const _Divider(),
++                    _Row(
++                      Icons.palette_outlined,
++                      'Background color',
++                      _str('bg_color').toUpperCase(),
++                      trailing: _Swatch(hex: _str('bg_color')),
++                      onTap: _pickBgColor,
++                    ),
++                  ],
++                ),
++              ),
++              const SectionLabel('Captions'),
++              InfoCard(
++                child: Column(
++                  children: [
++                    _Row(
++                      Icons.text_fields,
++                      'Font',
++                      prettify(_str('caption_font')),
++                      onTap: () => _pickDemo(
++                          key: 'caption_font',
++                          title: 'Choose a caption font',
++                          kind: DemoKind.image,
++                          options: _fontOptions),
++                    ),
++                    const _Divider(),
++                    _Row(
++                      Icons.format_color_text,
++                      'Color',
++                      prettify(_str('caption_color')),
++                      onTap: () => _pickDemo(
++                          key: 'caption_color',
++                          title: 'Choose a caption color',
++                          kind: DemoKind.image,
++                          options: _colorOptions),
++                    ),
++                    const _Divider(),
++                    _Row(
++                      Icons.format_size,
++                      'Size',
++                      '${_draft['caption_size']} pt',
++                      onTap: _pickSize,
++                    ),
++                  ],
++                ),
++              ),
++              const SectionLabel('Template'),
++              InfoCard(
++                child: _Row(
++                  Icons.dashboard_customize_outlined,
++                  'Video template',
++                  prettify(_str('video_template')),
++                  onTap: () => _pickDemo(
++                      key: 'video_template',
++                      title: 'Choose a video template',
++                      kind: DemoKind.video,
++                      options: _templateOptions),
++                ),
++              ),
++            ],
++          ),
++        ),
++        // ------------------------------------------------ save button
++        SafeArea(
++          top: false,
++          child: Padding(
++            padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
++            child: SizedBox(
++              width: double.infinity,
++              height: 54,
++              child: FilledButton(
++                onPressed: (dirty && !_saving) ? _save : null,
++                style: FilledButton.styleFrom(
++                  backgroundColor: AppColors.accent,
++                  foregroundColor: Colors.black,
++                  disabledBackgroundColor: AppColors.surfaceLight,
++                  disabledForegroundColor: AppColors.textSecondary,
++                  shape: RoundedRectangleBorder(
++                      borderRadius: BorderRadius.circular(27)),
++                  textStyle: const TextStyle(
++                      fontSize: 16, fontWeight: FontWeight.w700),
++                ),
++                child: _saving
++                    ? const SizedBox(
++                        width: 22,
++                        height: 22,
++                        child: CircularProgressIndicator(
++                            strokeWidth: 2.5, color: Colors.black),
++                      )
++                    : const Text('Save settings'),
++              ),
++            ),
++          ),
++        ),
++      ],
++    );
++  }
++}
++
++// ======================================================== background color
++class _BgColorSheet extends StatefulWidget {
++  const _BgColorSheet({required this.current});
++
++  final String current;
++
++  @override
++  State<_BgColorSheet> createState() => _BgColorSheetState();
++}
++
++class _BgColorSheetState extends State<_BgColorSheet> {
++  late String _hex = widget.current.toUpperCase();
++  late final _ctrl = TextEditingController(text: _hex);
++
++  static final _valid = RegExp(r'^#[0-9a-fA-F]{6}$'); // same rule as the backend
++
++  @override
++  void dispose() {
++    _ctrl.dispose();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final ok = _valid.hasMatch(_hex);
++    return Padding(
++      padding: EdgeInsets.fromLTRB(
++          20, 0, 20, 16 + MediaQuery.of(context).viewInsets.bottom),
++      child: Column(
++        mainAxisSize: MainAxisSize.min,
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          const Text('Background color',
++              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
++          const SizedBox(height: 16),
++          Wrap(
++            spacing: 12,
++            runSpacing: 12,
++            children: [
++              for (final c in _bgPresets)
++                GestureDetector(
++                  onTap: () => setState(() {
++                    _hex = c;
++                    _ctrl.text = c;
++                  }),
++                  child: Container(
++                    width: 44,
++                    height: 44,
++                    decoration: BoxDecoration(
++                      color: _Swatch.parse(c),
++                      shape: BoxShape.circle,
++                      border: Border.all(
++                        color: _hex.toUpperCase() == c
++                            ? AppColors.accent
++                            : AppColors.divider,
++                        width: _hex.toUpperCase() == c ? 3 : 1.5,
++                      ),
++                    ),
+                   ),
+-                ],
++                ),
++            ],
++          ),
++          const SizedBox(height: 16),
++          TextField(
++            controller: _ctrl,
++            textCapitalization: TextCapitalization.characters,
++            maxLength: 7,
++            onChanged: (v) => setState(() => _hex = v.trim()),
++            decoration: InputDecoration(
++              hintText: '#RRGGBB',
++              counterText: '',
++              errorText: ok ? null : 'Use a hex color like #FED415',
++              prefixIcon: Padding(
++                padding: const EdgeInsets.all(12),
++                child: _Swatch(hex: ok ? _hex : '#000000'),
+               ),
+             ),
+-            const SectionLabel('Captions'),
+-            InfoCard(
+-              child: Column(
+-                children: [
+-                  _Row(Icons.text_fields, 'Font', s.captionFont),
+-                  const _Divider(),
+-                  _Row(Icons.format_color_text, 'Color', s.captionColor),
+-                  const _Divider(),
+-                  _Row(Icons.format_size, 'Size', '${s.captionSize} pt'),
+-                ],
++          ),
++          const SizedBox(height: 16),
++          SizedBox(
++            width: double.infinity,
++            height: 52,
++            child: FilledButton(
++              onPressed: ok
++                  ? () => Navigator.of(context).pop(_hex.toUpperCase())
++                  : null,
++              style: FilledButton.styleFrom(
++                backgroundColor: AppColors.accent,
++                foregroundColor: Colors.black,
++                shape: RoundedRectangleBorder(
++                    borderRadius: BorderRadius.circular(26)),
+               ),
++              child: const Text('Use this color'),
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++// ============================================================ caption size
++class _SizeSheet extends StatefulWidget {
++  const _SizeSheet({required this.current});
++
++  final int current;
++
++  @override
++  State<_SizeSheet> createState() => _SizeSheetState();
++}
++
++class _SizeSheetState extends State<_SizeSheet> {
++  late double _size = widget.current.toDouble().clamp(8, 72);
++
++  @override
++  Widget build(BuildContext context) {
++    return Padding(
++      padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
++      child: Column(
++        mainAxisSize: MainAxisSize.min,
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          const Text('Caption size',
++              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
++          const SizedBox(height: 16),
++          Container(
++            height: 110,
++            width: double.infinity,
++            alignment: Alignment.center,
++            decoration: BoxDecoration(
++              color: AppColors.surfaceLight,
++              borderRadius: BorderRadius.circular(18),
+             ),
+-            const SectionLabel('Template'),
+-            InfoCard(
+-              child: _Row(Icons.dashboard_customize_outlined, 'Video template',
+-                  s.videoTemplate),
++            // preview text is scaled down so a 72pt caption still fits the box
++            child: Text('Your captions',
++                style: TextStyle(
++                    fontSize: _size.clamp(8, 48),
++                    fontWeight: FontWeight.w700)),
++          ),
++          Slider(
++            value: _size,
++            min: 8,
++            max: 72,
++            divisions: 64,
++            activeColor: AppColors.accent,
++            label: '${_size.round()} pt',
++            onChanged: (v) => setState(() => _size = v),
++          ),
++          Center(
++            child: Text('${_size.round()} pt',
++                style: const TextStyle(color: AppColors.textSecondary)),
++          ),
++          const SizedBox(height: 12),
++          SizedBox(
++            width: double.infinity,
++            height: 52,
++            child: FilledButton(
++              onPressed: () => Navigator.of(context).pop(_size.round()),
++              style: FilledButton.styleFrom(
++                backgroundColor: AppColors.accent,
++                foregroundColor: Colors.black,
++                shape: RoundedRectangleBorder(
++                    borderRadius: BorderRadius.circular(26)),
++              ),
++              child: const Text('Use this size'),
+             ),
+-          ],
+-        ),
++          ),
++        ],
+       ),
+     );
+   }
+ }
+ 
++// ================================================================ widgets
+ class _Row extends StatelessWidget {
+-  const _Row(this.icon, this.label, this.value, {this.trailing});
++  const _Row(this.icon, this.label, this.value, {this.trailing, this.onTap});
+ 
+   final IconData icon;
+   final String label;
+   final String value;
+   final Widget? trailing;
++  final VoidCallback? onTap;
+ 
+   @override
+   Widget build(BuildContext context) {
+-    return Padding(
+-      padding: const EdgeInsets.symmetric(vertical: 14),
+-      child: Row(
+-        children: [
+-          Icon(icon, size: 22, color: AppColors.textSecondary),
+-          const SizedBox(width: 14),
+-          Expanded(
+-            child: Text(label,
+-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500)),
+-          ),
+-          if (trailing != null) ...[trailing!, const SizedBox(width: 8)],
+-          Text(value, style: TextStyle(color: AppColors.textSecondary)),
+-        ],
++    return InkWell(
++      onTap: onTap,
++      borderRadius: BorderRadius.circular(12),
++      child: Padding(
++        padding: const EdgeInsets.symmetric(vertical: 14),
++        child: Row(
++          children: [
++            Icon(icon, size: 22, color: AppColors.textSecondary),
++            const SizedBox(width: 14),
++            Expanded(
++              child: Text(label,
++                  style: const TextStyle(
++                      fontSize: 15, fontWeight: FontWeight.w500)),
++            ),
++            if (trailing != null) ...[trailing!, const SizedBox(width: 8)],
++            Text(value, style: const TextStyle(color: AppColors.textSecondary)),
++            const SizedBox(width: 4),
++            const Icon(Icons.chevron_right,
++                size: 20, color: AppColors.textSecondary),
++          ],
++        ),
+       ),
+     );
+   }
+@@ -94,7 +481,7 @@ class _Swatch extends StatelessWidget {
+ 
+   final String hex;
+ 
+-  Color _parse() {
++  static Color parse(String hex) {
+     var h = hex.replaceAll('#', '');
+     if (h.length == 6) h = 'FF$h';
+     return Color(int.tryParse(h, radix: 16) ?? 0xFF000000);
+@@ -106,10 +493,9 @@ class _Swatch extends StatelessWidget {
+       width: 22,
+       height: 22,
+       decoration: BoxDecoration(
+-        color: _parse(),
++        color: parse(hex),
+         shape: BoxShape.circle,
+-        border: Border.all(
+-            color: AppColors.divider, width: 1.5),
++        border: Border.all(color: AppColors.divider, width: 1.5),
+       ),
+     );
+   }
+@@ -119,8 +505,6 @@ class _Divider extends StatelessWidget {
+   const _Divider();
+ 
+   @override
+-  Widget build(BuildContext context) => Divider(
+-        height: 1,
+-        color: AppColors.divider.withOpacity(0.5),
+-      );
++  Widget build(BuildContext context) =>
++      Divider(height: 1, color: AppColors.divider.withValues(alpha: 0.5));
+ }
+diff --git a/frontend/lib/screens/upload/upload_screen.dart b/frontend/lib/screens/upload/upload_screen.dart
+index 5f2805f..e0f491a 100644
+--- a/frontend/lib/screens/upload/upload_screen.dart
++++ b/frontend/lib/screens/upload/upload_screen.dart
+@@ -41,6 +41,15 @@ String _fmtSize(int bytes) {
+   return '${(bytes / 1024).toStringAsFixed(0)} KB';
+ }
+ 
++// What the backend / pipeline can do with a PDF. `id` is the exact name the API expects.
++const List<({String id, String label, String hint, IconData icon})> _actionChoices = [
++  (id: 'tts', label: 'Text to speech', hint: 'Audio narration (default)', icon: Icons.record_voice_over_outlined),
++  (id: 'summary', label: 'Summary', hint: 'Short summary of each part', icon: Icons.notes_outlined),
++  (id: 'quiz', label: 'Quiz', hint: 'Questions to test yourself', icon: Icons.quiz_outlined),
++  (id: 'podcast', label: 'Podcast', hint: 'Two-host conversation', icon: Icons.podcasts_outlined),
++  (id: 'video', label: 'Video', hint: 'Short videos with captions', icon: Icons.movie_outlined),
++];
++
+ // Persists the task key so the waiting UI survives leaving the screen / restarts.
+ class _TaskStore {
+   static const _key = 'active_task_id';
+@@ -68,6 +77,7 @@ class _UploadScreenState extends State<UploadScreen> {
+   bool _restoring = true;
+   bool _showReq = false;
+   bool _sending = false;
++  final Set<String> _actions = {'tts'}; // tts is selected by default
+ 
+   @override
+   void initState() {
+@@ -198,7 +208,11 @@ class _UploadScreenState extends State<UploadScreen> {
+ 
+       final res = await ApiHelper.upload<String>(
+         '/project/upload_pdf',
+-        fields: {'file': part}, // change 'file' if your backend expects another name
++        fields: {
++          'file': part,
++          // repeated form field: actions=tts&actions=quiz ... (never empty, tts is the fallback)
++          'actions': _actions.isEmpty ? ['tts'] : _actions.toList(),
++        },
+         context: context,
+         parser: (j) => _extractTaskKey(j) ?? '',
+       );
+@@ -237,6 +251,49 @@ class _UploadScreenState extends State<UploadScreen> {
+     return null;
+   }
+ 
++  // ------------------------------------------------------------ actions
++  Widget _actionPicker() {
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.start,
++      children: [
++        const Align(
++          alignment: Alignment.centerLeft,
++          child: Text('WHAT SHOULD WE CREATE?',
++              style: TextStyle(
++                  color: AppColors.textSecondary,
++                  fontSize: 12,
++                  letterSpacing: 1,
++                  fontWeight: FontWeight.w600)),
++        ),
++        const SizedBox(height: 8),
++        for (final a in _actionChoices)
++          CheckboxListTile(
++            value: _actions.contains(a.id),
++            onChanged: _sending
++                ? null
++                : (v) => setState(() {
++                      if (v == true) {
++                        _actions.add(a.id);
++                      } else if (_actions.length > 1) {
++                        _actions.remove(a.id); // keep at least one
++                      }
++                    }),
++            activeColor: AppColors.accent,
++            checkColor: Colors.black,
++            contentPadding: EdgeInsets.zero,
++            controlAffinity: ListTileControlAffinity.trailing,
++            dense: true,
++            secondary: Icon(a.icon, color: AppColors.textSecondary),
++            title: Text(a.label,
++                style: const TextStyle(fontWeight: FontWeight.w600)),
++            subtitle: Text(a.hint,
++                style: const TextStyle(
++                    color: AppColors.textSecondary, fontSize: 12)),
++          ),
++      ],
++    );
++  }
++
+   // ------------------------------------------------------------------- UI
+   @override
+   Widget build(BuildContext context) {
+@@ -289,6 +346,8 @@ class _UploadScreenState extends State<UploadScreen> {
+                 const SizedBox(height: 20),
+                 _selectedFileRow(_file!),
+               ],
++              const SizedBox(height: 24),
++              _actionPicker(),
+               const SizedBox(height: 28),
+               SizedBox(
+                 width: double.infinity,
+diff --git a/server/api/project.py b/server/api/project.py
+index 7bbd312..26865d3 100644
+--- a/server/api/project.py
++++ b/server/api/project.py
+@@ -4,7 +4,9 @@ import shutil
+ import uuid
+ from pathlib import Path
+ 
+-from fastapi import APIRouter, File, HTTPException, UploadFile
++from typing import List
++
++from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+ from pydantic import BaseModel
+ 
+ import crud
+@@ -19,6 +21,20 @@ from utils.r2_urls import project_out, r2_url
+ 
+ router = APIRouter(prefix="/project", tags=["scrolz-api"])
+ 
++# what the user can ask for on upload (same names the pipeline's ACTIONS uses). tts is the default.
++ALLOWED_ACTIONS = ("quiz", "podcast", "tts", "summary", "video")
++DEFAULT_ACTIONS = ("tts",)
++
++
++def parse_actions(raw: List[str]) -> dict:
++    """["quiz", "tts"]  (or ["quiz,tts"])  ->  {"quiz": True, "podcast": False, "tts": True, "summary": False, "video": False}"""
++    picked = {a.strip().lower() for item in raw for a in item.split(",") if a.strip()}
++    unknown = sorted(picked - set(ALLOWED_ACTIONS))
++    if unknown:
++        raise HTTPException(400, f"Unknown action(s) {unknown}. Allowed: {list(ALLOWED_ACTIONS)}")
++    picked = picked or set(DEFAULT_ACTIONS)  # nothing chosen -> tts
++    return {a: a in picked for a in ALLOWED_ACTIONS}
++
+ 
+ def get_owned(session: SessionDep, project_id: int, user_id: int):
+     project = crud.get_project(session, project_id)
+@@ -32,7 +48,9 @@ def upload_pdf(
+     session: SessionDep,
+     user_id: CurrentUser,
+     file: UploadFile = File(...),
++    actions: List[str] = Form(default=list(DEFAULT_ACTIONS)),  # repeated field: actions=tts&actions=quiz
+ ):
++    actions_map = parse_actions(actions)  # validate before anything is saved
+     if not crud.get_user(session, user_id):
+         raise HTTPException(404, "User not found")
+ 
+@@ -50,7 +68,7 @@ def upload_pdf(
+     task_id = uuid.uuid4().hex
+     init_task(task_id, task_type="process_pdf", project_name=original_name, user_id=user_id)
+     
+-    run_process_pdf.apply_async(args=[pdf_path, original_name, user_id, task_id], task_id=task_id)
++    run_process_pdf.apply_async(args=[pdf_path, original_name, user_id, task_id, actions_map], task_id=task_id)
+ 
+     return {"task_id": task_id, "status": "pending"}
+ 
+diff --git a/server/api/settings.py b/server/api/settings.py
+index 3d4e0ef..ad4da76 100644
+--- a/server/api/settings.py
++++ b/server/api/settings.py
+@@ -1 +1,90 @@
+-#video settings: tts model, aspect ratio, allow bg sound, 
+\ No newline at end of file
++"""User settings API.   GET /settings  ->  current settings   |   PUT /settings  ->  update the ones you send.
++
++Register it in main.py:   from api import settings   +   app.include_router(settings.router)
++(then delete the old /user/settings and /user/update/settings routes and the Settings* schemas from api/user.py)
++"""
++from typing import Optional
++
++from fastapi import APIRouter, Depends, HTTPException
++from pydantic import BaseModel, ConfigDict, Field
++
++import crud
++from authentication.auth import get_current_user
++from database import SessionDep
++from model import (
++    BgSoundOption, CaptionColorOption, CaptionFontOption, VideoTemplateOption, VoiceOption,
++)
++
++router = APIRouter(prefix="/settings", tags=["scrolz-api"])
++
++
++class SettingsOut(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++    voice: VoiceOption
++    bg_sound: BgSoundOption
++    bg_color: str
++    caption_font: CaptionFontOption
++    caption_color: CaptionColorOption
++    caption_size: int
++    video_template: VideoTemplateOption
++
++
++class SettingsUpdate(BaseModel):
++    """Every field is optional: send only what changed."""
++    voice: Optional[VoiceOption] = None
++    bg_sound: Optional[BgSoundOption] = None
++    bg_color: Optional[str] = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
++    caption_font: Optional[CaptionFontOption] = None
++    caption_color: Optional[CaptionColorOption] = None
++    caption_size: Optional[int] = Field(default=None, ge=8, le=72)
++    video_template: Optional[VideoTemplateOption] = None
++
++
++@router.get("", response_model=SettingsOut)
++def get_settings(session: SessionDep, user_id: int = Depends(get_current_user)):
++    return crud.get_or_create_user_settings(session, user_id)
++
++
++@router.put("", response_model=SettingsOut)
++def update_settings(
++    payload: SettingsUpdate,
++    session: SessionDep,
++    user_id: int = Depends(get_current_user),
++):
++    settings = crud.get_or_create_user_settings(session, user_id)
++    changes = payload.model_dump(exclude_none=True)
++    if not changes:  # nothing to change: just return what is saved
++        return settings
++    ok, updated = crud.update_data("settings", settings.id, changes, session)
++    if not ok:
++        raise HTTPException(status_code=404, detail="Settings not found")
++    return updated
++
++
++# ---------------------------------------------------------------- for the video pipeline
++# the app stores "video_tmplt_1"; the docker pipeline names its templates after the files in
++# create_video/video_templates/ (vt_a.py, vt_b.py, vt_c.py)
++PIPELINE_TEMPLATES = {
++    "video_tmplt_1": "vt_a",
++    "video_tmplt_2": "vt_b",
++    "video_tmplt_3": "vt_c",
++}
++
++
++def pipeline_options(settings) -> dict:
++    """The user's settings as the `options` object of the pipeline's POST /jobs.
++    Call it where the backend builds the job:   options = pipeline_options(crud.get_or_create_user_settings(session, user_id))
++    """
++    def raw(v):  # enum or plain string -> plain string
++        return getattr(v, "value", v)
++
++    return {
++        "voice": raw(settings.voice),  # "voice_1".."voice_5" (the pipeline already maps these to Kokoro voices)
++        "video_tmpl": PIPELINE_TEMPLATES.get(raw(settings.video_template)),
++        # not read by the pipeline yet, sent so it can start using them:
++        "bg_sound": raw(settings.bg_sound),
++        "bg_color": settings.bg_color,
++        "caption_font": raw(settings.caption_font),
++        "caption_color": raw(settings.caption_color),
++        "caption_size": settings.caption_size,
++    }
+diff --git a/server/main.py b/server/main.py
+index 2967ae6..1dc5f11 100644
+--- a/server/main.py
++++ b/server/main.py
+@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
+ 
+ from fastapi import FastAPI
+ from fastapi.staticfiles import StaticFiles
+-from api import project, user, library, saved, ai_chat, feed
++from api import project, user, library, saved, ai_chat, feed, settings
+ from database import create_db_and_tables
+ 
+ 
+@@ -28,5 +28,6 @@ app.include_router(library.router)
+ app.include_router(saved.router)
+ app.include_router(ai_chat.router)
+ app.include_router(feed.router)
++app.include_router(settings.router)
+ 
+ # run: uvicorn main:app --reload

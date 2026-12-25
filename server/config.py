@@ -11,28 +11,26 @@ BASE_URL = os.getenv("BASE_URL")
 POSTGRES_URL = os.getenv("POSTGRES_URL")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
-# LLM (OpenAI). Change the model in .env if you like.
+# LLM (OpenAI), used by the AI chat. Summary, quiz, podcast and video are made on the video worker.
 LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
 
-# stock visuals (https://www.pexels.com/api/)
-PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY")
+# ---------- video worker (the vid-pipeline Docker image running on Vast.ai) ----------
+VIDEO_WORKER_URL = os.getenv("VIDEO_WORKER_URL", "").rstrip("/")  # e.g. http://<vast ip>:<port>
+WORKER_TOKEN = os.getenv("WORKER_TOKEN", "")  # the same secret as WORKER_TOKEN on the worker
+# the address the WORKER uses to reach THIS API (it posts the finished job there). Must be reachable from the internet.
+CALLBACK_BASE_URL = (os.getenv("CALLBACK_BASE_URL") or BASE_URL or "").rstrip("/")
+WORKER_SUBMIT_TIMEOUT = int(os.getenv("WORKER_SUBMIT_TIMEOUT", "30"))
 
-# captions
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
-CAPTION_FONT = os.getenv(
-    "CAPTION_FONT", os.path.join(BASE_DIR, "create_video", "fonts", "DejaVuSans-Bold.ttf")
-)
+# ---------- Cloudflare R2 (covers are uploaded here by the API; videos/audio by the worker) ----------
+R2_BUCKET_COVERS = os.getenv("R2_BUCKET_COVERS", "").strip()
+R2_BUCKET_VIDEOS = os.getenv("R2_BUCKET_VIDEOS", "").strip()  # only used to build projects.video_path
 
-AUDIO_DIR = os.path.join(BASE_DIR, "audio")
-
+# temporary folders (a PDF and its cover live here only while the job is being prepared)
 JSON_DIR = os.path.join(BASE_DIR, "json")
 IMAGES_DIR = os.path.join(BASE_DIR, "images")
-VIDEO_ASSET = os.path.join(BASE_DIR, "video_assets")  # video_assets/<project>_<chunk>/0.jpg ...
-OUTPUT_VIDEO_DIR = os.path.join(BASE_DIR, "videos")
 PROCESS_PDF_DIR = os.path.join(BASE_DIR, "process_pdf")
-BG_SOUND_DIR = os.path.join(BASE_DIR, "create_video", "bg_sound")  # put your .mp3/.wav tracks here
 
-for folder in (AUDIO_DIR, JSON_DIR, IMAGES_DIR, VIDEO_ASSET, OUTPUT_VIDEO_DIR, PROCESS_PDF_DIR, BG_SOUND_DIR):
+for folder in (JSON_DIR, IMAGES_DIR, PROCESS_PDF_DIR):
     os.makedirs(folder, exist_ok=True)
 
 JWT_SECRET = os.getenv("JWT_SECRET")

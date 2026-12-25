@@ -2,10 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.exc import IntegrityError
 
+import billing
 import crud
 from authentication.auth import (CurrentUser, bearer, create_access_token, fetch_clerk_profile, verify_clerk_token)
 from database import SessionDep
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -166,5 +167,11 @@ def last_viewed(session: SessionDep, user_id: int = Depends(get_current_user)):
 
 
 @router.get("/billing", response_model=BillingOut)
-def get_billing(session: SessionDep, user_id: int = Depends(get_current_user)):
-    return crud.get_or_create_user_billing(session, user_id)
+async def get_billing(session: SessionDep, user_id: int = Depends(get_current_user)):
+    # RevenueCat holds the real balance; the old token_balance column is not used
+    row = crud.get_or_create_user_billing(session, user_id)
+    return BillingOut(
+        token_balance=await billing.get_balance(user_id),
+        auto_billing_enabled=row.auto_billing_enabled,
+        updated_at=datetime.now(timezone.utc),
+    )

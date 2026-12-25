@@ -60,6 +60,8 @@ class UserProfile {
 }
 
 class UserSettings {
+  // RAW enum values exactly as the backend stores them ("voice_1", "video_tmplt_2", ...).
+  // Use prettify(...) only when showing them.
   final String voice;
   final String bgSound;
   final String bgColor; // hex
@@ -81,15 +83,26 @@ class UserSettings {
   factory UserSettings.fromJson(dynamic json) {
     final m = _unwrap(json, 'settings');
     return UserSettings(
-      voice: prettify(m['voice']),
-      bgSound: prettify(m['bg_sound']),
+      voice: m['voice'] as String? ?? 'voice_1',
+      bgSound: m['bg_sound'] as String? ?? 'sound_1',
       bgColor: m['bg_color'] as String? ?? '#000000',
-      captionFont: prettify(m['caption_font']),
-      captionColor: prettify(m['caption_color']),
+      captionFont: m['caption_font'] as String? ?? 'font_1',
+      captionColor: m['caption_color'] as String? ?? 'color_1',
       captionSize: (m['caption_size'] as num?)?.toInt() ?? 16,
-      videoTemplate: prettify(m['video_template']),
+      videoTemplate: m['video_template'] as String? ?? 'video_tmplt_1',
     );
   }
+
+  /// Same keys the backend PUT /settings expects.
+  Map<String, dynamic> toJson() => {
+        'voice': voice,
+        'bg_sound': bgSound,
+        'bg_color': bgColor,
+        'caption_font': captionFont,
+        'caption_color': captionColor,
+        'caption_size': captionSize,
+        'video_template': videoTemplate,
+      };
 }
 
 class UserBilling {

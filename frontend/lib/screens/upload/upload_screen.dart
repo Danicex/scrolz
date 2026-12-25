@@ -13,7 +13,6 @@
 //   Result: isSuccess, isFailure, data, statusCode
 
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:dio/dio.dart' show MultipartFile;
 import 'package:file_picker/file_picker.dart';
@@ -25,20 +24,43 @@ import '../../core/utils/api_helper.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/library_models.dart';
 import '../library/reader_screen.dart';
+import '../profile/billing_screen.dart';
 
 // ------------------------------------------------------------------ config
 const int _maxBytes = 10 * 1024 * 1024; // 10 MB
-
-// Pricing: 1 MB = 1 token, rounded up (so 0.3 MB and 1.0 MB cost 1, 1.2 MB costs 2).
-const int _tokensPerMb = 1;
-int _estimateTokens(PlatformFile f) =>
-    math.max(1, (f.size / (1024 * 1024) * _tokensPerMb).ceil());
 
 String _fmtSize(int bytes) {
   if (bytes >= 1024 * 1024) {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
   return '${(bytes / 1024).toStringAsFixed(0)} KB';
+}
+
+// What the backend / pipeline can do with a PDF. `id` is the exact name the API expects.
+const List<({String id, String label, String hint, IconData icon})> _actionChoices = [
+  (id: 'tts', label: 'Text to speech', hint: 'Audio narration (default)', icon: Icons.record_voice_over_outlined),
+  (id: 'summary', label: 'Summary', hint: 'Short summary of each part', icon: Icons.notes_outlined),
+  (id: 'quiz', label: 'Quiz', hint: 'Questions to test yourself', icon: Icons.quiz_outlined),
+  (id: 'podcast', label: 'Podcast', hint: 'Two-host conversation', icon: Icons.podcasts_outlined),
+  (id: 'video', label: 'Video', hint: 'Short videos with captions', icon: Icons.movie_outlined),
+];
+
+/// Price of one uploaded PDF. All numbers come from the server.
+class _Quote {
+  _Quote(this.id, this.prices, this.balance);
+
+  final String id;
+  final Map<String, int> prices; // action id -> tokens for this PDF
+  int balance;
+
+  int total(Set<String> actions) =>
+      actions.fold(0, (sum, a) => sum + (prices[a] ?? 0));
+
+  static _Quote fromJson(dynamic j) => _Quote(
+        j['quote_id'] as String,
+        Map<String, int>.from(j['prices'] as Map),
+        j['balance'] as int,
+      );
 }
 
 // Persists the task key so the waiting UI survives leaving the screen / restarts.
@@ -65,9 +87,11 @@ class UploadScreen extends StatefulWidget {
 class _UploadScreenState extends State<UploadScreen> {
   PlatformFile? _file;
   String? _taskKey;
+  _Quote? _quote;
   bool _restoring = true;
   bool _showReq = false;
   bool _sending = false;
+  final Set<String> _actions = {'tts'}; // tts is selected by default
 
   @override
   void initState() {
@@ -90,6 +114,7 @@ class _UploadScreenState extends State<UploadScreen> {
     setState(() {
       _taskKey = null;
       _file = null;
+      _quote = null;
     });
   }
 
@@ -122,60 +147,15 @@ class _UploadScreenState extends State<UploadScreen> {
       return;
     }
 
-    setState(() => _file = f);
-    await _review();
+    setState(() {
+      _file = f;
+      _quote = null;
+    });
+    await _getQuote(f);
   }
 
-  // ----------------------------------------------------- approve / decline
-  Future<void> _review() async {
-    final f = _file;
-    if (f == null || _sending) return;
-
-    final approved = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.picture_as_pdf_outlined, size: 36),
-        title: const Text('PDF uploaded'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(f.name, maxLines: 2, overflow: TextOverflow.ellipsis),
-            const SizedBox(height: 2),
-            Text(_fmtSize(f.size),
-                style: const TextStyle(
-                    color: AppColors.textSecondary, fontSize: 12)),
-            const SizedBox(height: 16),
-            Text(
-              'It will cost ${_estimateTokens(f)} tokens to generate the videos.',
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Decline'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Approve'),
-          ),
-        ],
-      ),
-    );
-
-    if (!mounted) return;
-
-    if (approved == true) {
-      await _send(f);
-    } else {
-      setState(() => _file = null); // decline removes the pdf
-    }
-  }
-
-  // ------------------------------------------------------------------ send
-  Future<void> _send(PlatformFile f) async {
+  // ----------------------------------------------------------------- price
+  Future<void> _getQuote(PlatformFile f) async {
     if (_sending) return;
     setState(() => _sending = true);
 
@@ -196,35 +176,133 @@ class _UploadScreenState extends State<UploadScreen> {
 
       if (!mounted) return;
 
-      final res = await ApiHelper.upload<String>(
-        '/project/upload_pdf',
-        fields: {'file': part}, // change 'file' if your backend expects another name
+      final res = await ApiHelper.upload<_Quote>(
+        '/project/quote',
+        fields: {'file': part},
+        context: context,
+        parser: _Quote.fromJson,
+      );
+
+      if (!mounted) return;
+      if (res.isSuccess) setState(() => _quote = res.data);
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  // ----------------------------------------------------- approve / decline
+  Future<void> _review() async {
+    final f = _file;
+    final q = _quote;
+    if (f == null || q == null || _sending) return;
+
+    final cost = q.total(_actions);
+
+    final approved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.toll_outlined, size: 36),
+        title: const Text('Approve cost'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(f.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+            const SizedBox(height: 16),
+            for (final a in _actionChoices)
+              if (_actions.contains(a.id))
+                Text('${a.label}: ${q.prices[a.id]} tokens'),
+            const Divider(),
+            Text('Total: $cost tokens',
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            Text('Balance after: ${q.balance - cost} tokens'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Approve'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || approved != true) return;
+    await _start(q);
+  }
+
+  // ----------------------------------------------------------------- start
+  Future<void> _start(_Quote q) async {
+    if (_sending) return;
+    setState(() => _sending = true);
+
+    try {
+      final res = await ApiHelper.post<String>(
+        '/project/start',
+        body: {'quote_id': q.id, 'actions': _actions.toList()},
         context: context,
         parser: (j) => _extractTaskKey(j) ?? '',
       );
 
       if (!mounted) return;
-      if (res.isFailure) return; // helper showed the error; file kept for retry
+      if (res.statusCode == 409) setState(() => _quote = null); // quote expired
+      if (res.isFailure) return; // helper already showed the error
 
       final key = res.data ?? '';
-      if (key.isEmpty) {
-        await ApiHelper.showMessageDialog(context,
-            title: 'Error',
-            message:
-                'The server accepted the file but did not return a task key.',
-            isError: true);
-        return;
-      }
+      if (key.isEmpty) return;
 
       await _TaskStore.save(key);
       if (!mounted) return;
       setState(() {
         _taskKey = key;
         _file = null;
+        _quote = null;
       });
     } finally {
       if (mounted) setState(() => _sending = false);
     }
+  }
+
+  Future<void> _getTokens() async {
+    await Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => const BillingScreen()));
+    // the balance may have changed while the user was away
+    final res = await ApiHelper.get<int>(
+      '/billing/me',
+      parser: (j) => j['balance'] as int,
+    );
+    if (mounted && res.isSuccess) setState(() => _quote?.balance = res.data!);
+  }
+
+  Widget _costSummary(_Quote q) {
+    final cost = q.total(_actions);
+    final short = cost - q.balance;
+    return Column(
+      children: [
+        Text('Cost: $cost tokens  ·  Balance: ${q.balance}',
+            style: const TextStyle(fontWeight: FontWeight.w700)),
+        if (short > 0)
+          Text('You need $short more tokens',
+              style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+      ],
+    );
+  }
+
+  // Decides what the main button says and does.
+  ({String label, VoidCallback onTap}) _mainButton() {
+    final f = _file;
+    final q = _quote;
+    if (f == null) return (label: 'Select file', onTap: _pick);
+    if (q == null) return (label: 'Calculate cost', onTap: () => _getQuote(f));
+    if (q.total(_actions) > q.balance) {
+      return (label: 'Get tokens', onTap: _getTokens);
+    }
+    return (label: 'Review & generate', onTap: _review);
   }
 
   static String? _extractTaskKey(dynamic j) {
@@ -235,6 +313,52 @@ class _UploadScreenState extends State<UploadScreen> {
       return v?.toString();
     }
     return null;
+  }
+
+  // ------------------------------------------------------------ actions
+  Widget _actionPicker() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Align(
+          alignment: Alignment.centerLeft,
+          child: Text('WHAT SHOULD WE CREATE?',
+              style: TextStyle(
+                  color: AppColors.textSecondary,
+                  fontSize: 12,
+                  letterSpacing: 1,
+                  fontWeight: FontWeight.w600)),
+        ),
+        const SizedBox(height: 8),
+        for (final a in _actionChoices)
+          CheckboxListTile(
+            value: _actions.contains(a.id),
+            onChanged: _sending
+                ? null
+                : (v) => setState(() {
+                      if (v == true) {
+                        _actions.add(a.id);
+                      } else if (_actions.length > 1) {
+                        _actions.remove(a.id); // keep at least one
+                      }
+                    }),
+            activeColor: AppColors.accent,
+            checkColor: Colors.black,
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.trailing,
+            dense: true,
+            secondary: Icon(a.icon, color: AppColors.textSecondary),
+            title: Text(a.label,
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            subtitle: Text(
+                _quote == null
+                    ? a.hint
+                    : '${a.hint} · ${_quote!.prices[a.id]} tokens',
+                style: const TextStyle(
+                    color: AppColors.textSecondary, fontSize: 12)),
+          ),
+      ],
+    );
   }
 
   // ------------------------------------------------------------------- UI
@@ -289,12 +413,18 @@ class _UploadScreenState extends State<UploadScreen> {
                 const SizedBox(height: 20),
                 _selectedFileRow(_file!),
               ],
+              const SizedBox(height: 24),
+              _actionPicker(),
               const SizedBox(height: 28),
+              if (_quote != null) ...[
+                _costSummary(_quote!),
+                const SizedBox(height: 12),
+              ],
               SizedBox(
                 width: double.infinity,
                 height: 56,
                 child: FilledButton(
-                  onPressed: _sending ? null : (_file == null ? _pick : _review),
+                  onPressed: _sending ? null : _mainButton().onTap,
                   style: FilledButton.styleFrom(
                     backgroundColor: AppColors.accent,
                     foregroundColor: Colors.black,
@@ -310,7 +440,7 @@ class _UploadScreenState extends State<UploadScreen> {
                           child: CircularProgressIndicator(
                               strokeWidth: 2.5, color: Colors.black),
                         )
-                      : Text(_file == null ? 'Select file' : 'Review & generate'),
+                      : Text(_mainButton().label),
                 ),
               ),
             ],
@@ -352,7 +482,12 @@ class _UploadScreenState extends State<UploadScreen> {
           ),
           IconButton(
             icon: const Icon(Icons.close, size: 18),
-            onPressed: _sending ? null : () => setState(() => _file = null),
+            onPressed: _sending
+                ? null
+                : () => setState(() {
+                      _file = null;
+                      _quote = null;
+                    }),
           ),
         ],
       ),

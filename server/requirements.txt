@@ -10,13 +10,6 @@ openai
 celery
 redis
 requests
-moviepy>=2.1
-openai-whisper
-voxcpm
-soundfile
-numpy
 pydantic
 PyJWT[crypto]
 boto3
-pymupdf
-

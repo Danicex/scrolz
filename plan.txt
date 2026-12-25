@@ -2,13 +2,8 @@
 
 ------------------------------
 Podcast -- done but not tested
-modularize every thing ----- not done
-create 3 video templates / make video show the right visuals. 
-use docker to build project / store in docker hub / make new request spin up docker on vasr.ai stor result in ur db and r2
-
-Settings --     
-Billing -- 
-
+Billing -- not yet
+create video template -- no limit
 
 ------------------------
 more natural tts (sound should be natural), vituals to macth the content and context, make video look good. 
@@ -18,20 +13,5 @@ Deploy backend
 Test backend
 Test frontend launch on playstore
 
--------------overall workflow-------------
-* fastapi takes request: 
-    payload: {
-           pdf: file,
-        actions: [],
-    }
-* fastapi starts a task that convert pdf to chunks, store cover on cloudflare, create json structure
-* task sends request to vast.ai (json, dict)
-* vast.ai loads the docker image if not initialized 
-* program runs the TTS action by default. then use the dict to decide what next
 
-----------------vast.ai setup--------------
-* structure ur code in dir (create_video, generate_tts, podcast, summary, quiz )
-* setup task for actions
-* dockerize the codebase
-* push to vast.ai
-* connect via api
+ 
