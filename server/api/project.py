@@ -1,26 +1,32 @@
 import json
 import os
-import secrets
+import shutil
 import uuid
 from pathlib import Path
+from typing import List
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
-import pymupdf
-from fastapi import APIRouter, File, Header, HTTPException, UploadFile
-from pydantic import BaseModel
-
-import billing
 import crud
 from authentication.auth import CurrentUser
 from config import PROCESS_PDF_DIR
 from database import SessionDep
-from redis_client import redis_client
-from task.task import run_process_pdf, run_video_pipeline
+from task.task import run_process_pdf
 from task.task_status import get_task, init_task
-
-
+from utils import worker_client
 from utils.r2_urls import project_out, r2_url
-
 router = APIRouter(prefix="/project", tags=["scrolz-api"])
+
+
+ALLOWED_ACTIONS = ("quiz", "podcast", "tts", "summary", "video")
+DEFAULT_ACTIONS = ("tts",)
+
+def parse_actions(raw: List[str]) -> dict:
+    picked = {a.strip().lower() for item in raw for a in item.split(",") if a.strip()}
+    unknown = sorted(picked - set(ALLOWED_ACTIONS))
+    if unknown:
+        raise HTTPException(400, f"Unknown action(s) {unknown}. Allowed: {list(ALLOWED_ACTIONS)}")
+    picked = picked or set(DEFAULT_ACTIONS)
+    return {a: a in picked for a in ALLOWED_ACTIONS}
 
 
 def get_owned(session: SessionDep, project_id: int, user_id: int):
@@ -30,120 +36,58 @@ def get_owned(session: SessionDep, project_id: int, user_id: int):
     return project
 
 
-MAX_BYTES = 10 * 1024 * 1024
-WORDS_PER_CHUNK = 500  # keep in step with how your worker chunks the text
-QUOTE_SECONDS = 30 * 60
-WORKER_SECRET = os.environ["WORKER_SECRET"]
+@router.post("/upload_pdf")
+def upload_pdf(
+    session: SessionDep,
+    user_id: CurrentUser,
+    file: UploadFile = File(...),
+    actions: List[str] = Form(default=list(DEFAULT_ACTIONS)),  # repeated field: actions=tts&actions=quiz
+):
+    actions_map = parse_actions(actions)  # validate before anything is saved
+    if not crud.get_user(session, user_id):
+        raise HTTPException(404, "User not found")
 
-
-def count_chunks(pdf_path: str) -> int:
-    with pymupdf.open(pdf_path) as doc:
-        words = sum(len(page.get_text().split()) for page in doc)
-    return -(-words // WORDS_PER_CHUNK)  # round up
-
-
-@router.post("/quote")
-async def quote(user_id: CurrentUser, file: UploadFile = File(...)):
-    """Step 1: save the PDF and return the price per action. Nothing is charged."""
     original_name = Path(file.filename or "").name
     if not original_name.lower().endswith(".pdf"):
         raise HTTPException(400, "Only .pdf files are accepted")
 
-    data = await file.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise HTTPException(413, "The maximum allowed size is 10 MB")
-
+    # unique name, so two uploads with the same file name never overwrite each other
     os.makedirs(PROCESS_PDF_DIR, exist_ok=True)
     pdf_path = os.path.join(PROCESS_PDF_DIR, f"{uuid.uuid4().hex}_{original_name}")
     with open(pdf_path, "wb") as f:
-        f.write(data)
+        shutil.copyfileobj(file.file, f)
 
-    try:
-        chunks = count_chunks(pdf_path)
-    except Exception:
-        os.remove(pdf_path)
-        raise HTTPException(400, "Could not read this PDF")
-    if chunks == 0:
-        os.remove(pdf_path)
-        raise HTTPException(400, "No text found. Scanned PDFs are not supported yet")
+    # 1) write the status record, 2) only then queue the job with the same id
+    task_id = uuid.uuid4().hex
+    init_task(task_id, task_type="process_pdf", project_name=original_name, user_id=user_id)
+    
+    run_process_pdf.apply_async(args=[pdf_path, original_name, user_id, task_id, actions_map], task_id=task_id)
 
-    quote_id = uuid.uuid4().hex
-    redis_client.set(
-        f"quote:{quote_id}",
-        json.dumps({"user_id": user_id, "path": pdf_path, "name": original_name, "chunks": chunks}),
-        ex=QUOTE_SECONDS,
-    )
-    return {
-        "quote_id": quote_id,
-        "chunks": chunks,
-        "prices": {action: price * chunks for action, price in billing.PRICES.items()},
-        "balance": await billing.get_balance(user_id),
-    }
-
-
-class StartPayload(BaseModel):
-    quote_id: str
-    actions: list[str]
-
-
-@router.post("/start")
-async def start(payload: StartPayload, session: SessionDep, user_id: CurrentUser):
-    """Step 2: the user approved. Charge, then queue the job."""
-    if not crud.get_user(session, user_id):
-        raise HTTPException(404, "User not found")
-
-    actions = sorted(set(payload.actions))
-    if not actions or any(a not in billing.PRICES for a in actions):
-        raise HTTPException(400, "Unknown action")
-
-    # read and delete in one step, so a double tap cannot start two jobs
-    key = f"quote:{payload.quote_id}"
-    raw = redis_client.getdel(key)
-    if not raw:
-        raise HTTPException(409, "This quote was already used or has expired")
-    data = json.loads(raw)
-    if data["user_id"] != user_id:
-        redis_client.set(key, raw, ex=QUOTE_SECONDS)
-        raise HTTPException(404, "Quote not found")
-
-    # after an unclear billing error, a retry must use the same selection
-    actions = data.get("actions", actions)
-    cost = sum(billing.PRICES[a] for a in actions) * data["chunks"]
-    task_id = payload.quote_id
-
-    try:
-        await billing.charge(user_id, cost, task_id)
-    except HTTPException as error:
-        if error.status_code != 402:  # we may have charged, so lock the selection
-            data["actions"] = actions
-        redis_client.set(key, json.dumps(data), ex=QUOTE_SECONDS)
-        raise
-
-    try:
-        init_task(task_id, task_type="process_pdf", project_name=data["name"], user_id=user_id)
-        run_process_pdf.apply_async(
-            args=[data["path"], data["name"], user_id, task_id, actions], task_id=task_id
-        )
-    except Exception:
-        billing.refund_job(task_id)
-        raise HTTPException(503, "Could not start the job. Your tokens were returned")
-
-    return {"task_id": task_id, "status": "pending", "cost": cost}
+    return {"task_id": task_id, "status": "pending"}
 
 
 @router.get("/task/{task_id}")
-def task_status(task_id: str):
+def task_status(task_id: str, debug: bool = False):
     """Where the job is. status: pending -> processing_pdf -> creating_video -> done (or failed).
 
     percent    0-100
     current    what it is doing right now (stage, step, chunk i of n)
     events     every step so far, with time
     failed_at  the step it was on when it broke (only if failed), plus `error`
+    ?debug=true also returns the Python traceback (keep this off for real users)
     """
     task = get_task(task_id)
     if not task:
         raise HTTPException(404, "Task not found (it may have expired)")
-    task.pop("traceback", None)  # never send server internals to the app
+    if not debug:
+        task.pop("traceback", None)
+
+    if task.get("status") == "creating_video":  # the worker is busy: show how far it is
+        remote = worker_client.job_progress(task_id)
+        progress = (remote or {}).get("progress") or {}
+        if progress.get("total"):
+            task["percent"] = round(40 + 59 * progress.get("done", 0) / progress["total"], 1)
+            task["worker"] = {"stage": progress.get("stage"), "done": progress.get("done"), "total": progress["total"]}
     return task
 
 
@@ -171,6 +115,7 @@ def get_project_content(session: SessionDep, project_id: int,
             "quiz": c.quiz,
             "audio": r2_url(c.audio),
             "video_url": r2_url(c.video_url),
+            "podcast": r2_url(c.podcast),
             "project_name": c.project_name,
         }
         for c in crud.get_project_chunks(session, project_id)
@@ -188,34 +133,3 @@ def delete_project(session: SessionDep, project_id: int, user_id: CurrentUser):
     get_owned(session, project_id, user_id)
     crud.delete_project(session, project_id)
     return {"deleted": project_id}
-
-
-class VideoTaskPayload(BaseModel):
-    task_id: str
-    original_name: str
-    json_path: str
-    project_id: int
-    job_id: str
-    user_id: int
-
-
-@router.post("/complete_video_task")
-def complete_video_task(param: VideoTaskPayload, x_worker_secret: str = Header("")):
-    # only your worker may queue video jobs, otherwise anyone gets free GPU time
-    if not secrets.compare_digest(x_worker_secret.encode(), WORKER_SECRET.encode()):
-        raise HTTPException(401, "Not allowed")
-    init_task(
-        param.task_id,
-        task_type="processing video",
-        project_name=param.original_name,
-        user_id=param.user_id,
-    )
-    run_video_pipeline.apply_async(
-        args=[param.json_path, param.project_id, param.job_id],
-        task_id=param.task_id,
-    )
-    return {
-        "status": "started",
-        "task_id": param.task_id,
-        "project_id": param.project_id,
-    }

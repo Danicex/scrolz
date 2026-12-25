@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.exc import IntegrityError
 
-import billing
+import utils.billing as billing
 import crud
 from authentication.auth import (CurrentUser, bearer, create_access_token, fetch_clerk_profile, verify_clerk_token)
 from database import SessionDep
